@@ -1,8 +1,9 @@
 import { Player, Rules } from './Rules';
-import type { Choice, FoeType, Prize } from './Rules';
+import { BattleDeck } from './BattleDeck';
+import type { BattleSetup, Choice, FoeType, Height, Monster, Rank, SkillState, SpawnRow, Stage } from './Rules';
 
-export type { Choice, FoeType, Prize, School } from './Rules';
-export type Mode = 'ready' | 'fight' | 'choice' | 'rest' | 'pause' | 'win' | 'lose' | 'shop';
+export type { BattleSetup, Choice, FoeType, School, SkillState } from './Rules';
+export type Mode = 'ready' | 'fight' | 'choice' | 'pause' | 'win' | 'lose' | 'chest';
 
 export interface Point {
     x: number;
@@ -10,13 +11,46 @@ export interface Point {
     z: number;
 }
 
+export interface Gun {
+    slot: number;
+    ammo: number;
+    clip: number;
+    fire: number;
+    cool: number;
+    reload: number;
+}
+
+export interface Projectile extends Point {
+    slot: number;
+    dx: number;
+    dy: number;
+    dz: number;
+    speed: number;
+    age: number;
+    aimX: number;
+    aimY: number;
+    left: number;
+    power: number;
+    heights: Height[];
+    pierce: number;
+    hits: number[];
+}
+
 export interface Foe extends Point {
     id: number;
+    mid: Monster;
     type: FoeType;
     boss: boolean;
+    name: string;
+    rank: Rank;
     size: number;
     hp: number;
     maxHp: number;
+    shield: number;
+    maxShield: number;
+    shieldBreak: number;
+    damage: number;
+    defense: number;
     phase: number;
     top: number;
     eye: number;
@@ -31,9 +65,22 @@ export interface Foe extends Point {
     impulse: number;
     curseCD: number;
     curse: number | null;
+    weakTime: number;
+    weakHp: number;
+    weakMax: number;
+    stun: number;
+    /** 仅用于衔接失衡动作。旧档未记录时直接进入失衡保持段。 */
+    staggerAt?: number;
+    healingId: number | null;
+    healTime: number;
+    slow: number;
+    poison: number;
+    burning: number;
+    dotTime: number;
+    dotPower: number;
+    summonWait: number;
 }
 
-/** 表现层只接收事件。飞剑的目标点在到达前逐帧跟随敌人。 */
 export interface BattleEffect {
     kind: 'beam' | 'hit' | 'ring' | 'coin' | 'sword' | 'hurt';
     to: Point;
@@ -48,339 +95,278 @@ export interface BattleEffect {
     radius?: number;
     index?: number;
     target?: Foe;
+    slot?: number;
 }
 
-interface Flight {
-    target: Foe;
+interface Sword {
     to: Point;
+    targetId: number;
     left: number;
     power: number;
 }
 
-interface Contact {
-    foe: Foe;
-    point: Point;
+interface Batch {
+    row: SpawnRow;
+    next: number;
+    remaining: number;
 }
 
-const camera = { x: 0, y: 2.25, z: 12 };
 const focal = 480 / Math.tan(37 * Math.PI / 180);
 const pitchCos = Math.cos(0.079);
 const pitchSin = Math.sin(0.079);
-const archetypes = {
-    grunt: { hp: 61, size: 1, top: 2.17, eye: 1.53, speed: 1.76, reach: 4.1 },
-    wisp: { hp: 39, size: 0.84, top: 2.13, eye: 1.53, speed: 3.07, reach: 4.1 },
-    oni: { hp: 230, size: 1.56, top: 3.6, eye: 2.54, speed: 1.29, reach: 5.7 },
-    boss: { hp: 3950, size: 2.29, top: 5.3, eye: 3.74, speed: 1.75, reach: 7.4 }
-};
+const gunOffsets = [0, -0.42, 0.42, -0.78, 0.78];
 
-/** 固定机位守关。战斗和奖励仅依赖逻辑时间，可独立于场景运行。 */
-export class Battle {
+/** 可存档的数据与表现回调分开，保存对象间的关联只用局内编号。 */
+class Session {
+    p = new Player();
     mode: Mode = 'ready';
-    beforePause: Mode = 'ready';
-    p!: Player;
-    readonly foes: Foe[] = [];
+    setup: BattleSetup = { stage: 1 };
+    deck = new BattleDeck({ stage: 1, seed: 0 });
+    foes: Foe[] = [];
+    guns: Gun[] = [];
+    projectiles: Projectile[] = [];
     choices: Choice[] = [];
+    chest: Choice[] = [];
     clock = 0;
     wave = 0;
     downed = 0;
     kills = 0;
     combo = 0;
     bestCombo = 0;
-    seconds = 0;
-    record = 0;
-    bestTime = 0;
+    headCombo = 0;
+    headTime = 0;
+    comboTime = 0;
     notice = '';
     noticeLength = 0;
     notifyTime = 0;
+    auto = true;
+    targetId: number | null = null;
+    lockedId: number | null = null;
+    lockedWeak = false;
+    protected lockedHead = false;
+    protected flights: Sword[] = [];
+    protected batches: Batch[] = [];
+    protected serial = 0;
+    protected waveTime = 0;
+    protected extra = 0;
+    protected clearTime = 0;
+}
+
+/** 本地战斗裁定。每个逻辑步先结算飞弹和敌人，再处理失败、升级、宝箱及胜利。 */
+export class Battle extends Session {
+    readonly aimRect = Rules.aimRect;
     onSound: (id: string) => void = () => {};
     onEffect: (event: BattleEffect) => void = () => {};
+    onCheckpoint: () => void = () => {};
 
-    private beforeShop: Mode = 'ready';
-    private readonly flights: Flight[] = [];
-    private readonly swordTimers: number[] = [];
-    private serial = 0;
-    private spawned = 0;
-    private nextSpawn = 0;
-    private comboTime = 0;
-    private clearTime = 0;
-    private aiming = false;
-    private pendingShot = false;
+    get stage(): Stage {
+        return Rules.stages[this.setup.stage - 1];
+    }
 
-    constructor() {
-        this.reset();
+    get waveCount(): number {
+        return this.stage.waves.length;
     }
 
     get waveName(): string {
-        return Rules.waveNames[this.wave] ?? '无尽 · ' + (this.wave - 4);
+        return '第 ' + (this.wave + 1) + '/' + this.waveCount + ' 波';
     }
 
     get total(): number {
-        return Rules.waves[this.wave] ?? Math.min(260, 120 + 12 * (this.wave - 5));
+        return this.stage.waves[this.wave] + this.extra;
     }
 
     get left(): number {
         return this.total - this.downed;
     }
 
-    get realm(): string {
-        return Rules.realm(this.p.level);
+    get seconds(): number {
+        return this.clock;
     }
 
-    get nextRealm(): string {
-        return Rules.realm(this.p.level + 1);
+    get maxLevel(): number {
+        return this.deck.limit;
+    }
+
+    get weaponName(): string {
+        return this.deck.weapon.name;
+    }
+
+    get weaponLevel(): number {
+        return this.deck.weaponLevel;
+    }
+
+    get skills(): SkillState[] {
+        return this.deck.skills;
     }
 
     get needed(): number {
-        return Rules.levels[this.p.level] ?? 60;
+        return Rules.levels[this.p.level - 1] ?? 0;
     }
 
-    /** 重置整局，保留历史纪录。表现层据玩家引用变化同步重置币池。 */
+    get realm(): string {
+        return 'Lv.' + this.p.level;
+    }
+
+    get nextRealm(): string {
+        return 'Lv.' + (this.deck.round + 1);
+    }
+
+    /** 清理本局所有状态，不改动由场景安装的回调。 */
     reset(): void {
-        this.p = new Player();
-        this.foes.length = 0;
-        this.flights.length = 0;
-        this.swordTimers.length = 0;
-        this.choices.length = 0;
-        this.clock = 0;
-        this.wave = 0;
-        this.spawned = 0;
-        this.downed = 0;
-        this.kills = 0;
-        this.combo = 0;
-        this.bestCombo = 0;
-        this.comboTime = 0;
-        this.clearTime = 0;
-        this.seconds = 0;
-        this.nextSpawn = 1.85;
-        this.notice = '';
-        this.noticeLength = 0;
-        this.notifyTime = 0;
-        this.beforePause = 'ready';
-        this.beforeShop = 'ready';
-        this.switchMode('ready');
-        for (const [type, x, z] of Rules.opening) {
-            this.place(type, x, z, false);
-        }
+        Object.assign(this, new Session());
     }
 
-    /** 仅待战或波间休整可发起新一波。 */
-    start(): void {
-        if (this.mode === 'ready') {
-            this.switchMode('fight');
-            this.onSound('wave');
-        } else if (this.mode === 'rest') {
-            this.switchMode('fight');
-            this.wave++;
-            this.downed = 0;
-            this.spawned = 0;
-            this.clearTime = 0;
-            this.combo = 0;
-            this.nextSpawn = 1.05;
-            this.p.rain = 0;
-            this.p.charge = Math.max(this.p.charge, 35);
-            this.p.inv = 1;
-            this.p.guard = 0;
-            this.p.guardCD = 0;
-            const count = Math.min(15 + this.wave * 3, this.total, 36);
-            for (let i = 0; i < count; i++) {
-                this.spawn();
+    /** 战前配置按值锁定，重试也重新生成一把满弹中央枪。 */
+    begin(setup: BattleSetup): void {
+        if (!Number.isInteger(setup.stage) || !Rules.stages[setup.stage - 1]) {
+            throw new Error('无效的关卡编号');
+        }
+        this.reset();
+        this.setup = { ...setup, bans: (setup.bans ?? []).slice(0, 6) };
+        this.deck = new BattleDeck(this.setup);
+        this.p.maxHp = Math.max(1, Math.round(setup.wallHp ?? 100));
+        this.p.hp = this.p.maxHp;
+        this.p.power = Math.max(0.01, setup.power ?? 1);
+        this.p.rate = Math.max(0.01, setup.rate ?? 1);
+        this.syncBuild();
+        this.mode = 'fight';
+        this.startWave();
+        this.onCheckpoint();
+    }
+
+    /** 只在局内保存。字典包含随机进度、武器、飞行物及已到账但尚未关闭的宝箱。 */
+    snapshot(): string {
+        const state = new Session();
+        for (const key of Object.keys(state)) {
+            Object.assign(state, { [key]: this[key as keyof Session] });
+        }
+        return JSON.stringify({ version: 2, state });
+    }
+
+    /** 执行中的关卡从暂停恢复，选择与宝箱直接恢复原面板，不重新发奖。 */
+    restore(json: string): boolean {
+        try {
+            const data = JSON.parse(json);
+            const state = data.state as Session;
+            if (data.version !== 2 || !['fight', 'pause', 'choice', 'chest'].includes(state.mode)) {
+                return false;
             }
-            this.notify(this.waveName + '  ·  妖潮再临');
+            const stage = Rules.stages[state.setup.stage - 1];
+            if (!stage || !stage.waves[state.wave] || !state.p.hp || !state.guns.length || state.guns.length !== state.deck.gunCount) {
+                return false;
+            }
+            if (!Array.isArray(state.foes) || !Array.isArray(state.projectiles) || !Array.isArray(state.deck.skills)) {
+                return false;
+            }
+            const restored = new Session();
+            for (const key of Object.keys(restored)) {
+                if (!Object.prototype.hasOwnProperty.call(state, key)) {
+                    return false;
+                }
+                Object.assign(restored, { [key]: state[key as keyof Session] });
+            }
+            restored.deck = Object.assign(new BattleDeck(state.setup), state.deck);
+            restored.p = Object.assign(new Player(), state.p);
+            Object.assign(this, restored);
+            if (this.mode === 'fight') {
+                this.mode = 'pause';
+            }
+            return true;
+        } catch {
+            return false;
         }
     }
 
-    /** 恢复暂停前状态、迎战下一波、携带通关构筑入无尽或败后重开。 */
+    /** 暂停只影响交战中的关卡。 */
+    pause(): void {
+        if (this.mode === 'fight') {
+            this.mode = 'pause';
+            this.onCheckpoint();
+        }
+    }
+
+    /** 继续原剩余时间，所有计时器均使用战斗时间。 */
     proceed(): void {
         if (this.mode === 'pause') {
-            this.switchMode(this.beforePause);
-            return;
-        }
-        if (this.mode === 'win') {
-            this.p.hp = this.p.maxHp;
-            this.p.ammo = this.p.clip;
-            this.p.reload = 0;
-            this.p.charge = 100;
-            this.switchMode('rest');
-        } else if (this.mode === 'lose') {
-            this.reset();
-        }
-        this.start();
-    }
-
-    /** 暂停可回到原先的待战或交战界面。 */
-    pause(): void {
-        if (this.mode === 'fight' || this.mode === 'ready') {
-            this.beforePause = this.mode;
-            this.switchMode('pause');
+            this.mode = 'fight';
         }
     }
 
-    /** 进入聚宝阁后冻结战斗计时。 */
-    shop(): void {
-        if (this.mode === 'fight' || this.mode === 'ready' || this.mode === 'pause' || this.mode === 'rest') {
-            this.beforeShop = this.mode;
-            this.switchMode('shop');
-            this.onSound('click');
-        }
-    }
-
-    /** 从聚宝阁原路返回，避免从休整或暂停直接开战。 */
-    leaveShop(): void {
-        if (this.mode === 'shop') {
-            this.switchMode(this.beforeShop);
-        }
-    }
-
-    /** 推币机实际接受投币时扣款。 */
-    spend(): boolean {
-        if (this.mode !== 'shop' || this.p.coins <= 0) {
-            return false;
-        }
-        this.p.coins--;
-        return true;
-    }
-
-    /** 普通铜钱落袋奖励。 */
-    reward(): Prize {
-        return Rules.draw(this.p);
-    }
-
-    /** 实物法宝落袋奖励。 */
-    item(id: string): Prize {
-        return Rules.collect(this.p, id);
-    }
-
-    /** 查询未落袋法宝的即时效果，不改动构筑。 */
-    preview(id: string): string {
-        return Rules.treasure(this.p, id).desc;
-    }
-
-    /** 消耗当前境界修为，超出的修为留给下一次突破。 */
-    choose(index: number): boolean {
+    /** 只确认当前一轮。连升时前一轮生效后才生成新的候选。 */
+    choose(index: number, round = this.deck.round): boolean {
         const choice = this.choices[index];
-        if (this.mode !== 'choice' || !Number.isInteger(index) || !choice) {
+        if (this.mode !== 'choice' || !choice || round !== this.deck.round || !this.deck.apply(choice)) {
             return false;
         }
-        Rules.learn(this.p, choice);
-        this.p.xp -= this.needed;
-        this.p.level++;
-        this.choices.length = 0;
-        this.switchMode('fight');
-        this.notify(this.realm + '  ·  ' + choice.name, 1.18);
+        this.choices = [];
+        this.syncBuild();
+        this.notify('领悟 · ' + choice.name);
         this.onSound('jackpot');
-        this.ring({ x: 0, y: 0, z: 12 }, 18, '#ffe48c', 1);
+        this.resumeRewards();
         return true;
     }
 
-    /** 540 × 960 左上角为原点。轻点也保留一次手动攻击。 */
-    aim(x: number, y: number): void {
-        if (this.mode === 'ready') {
-            this.start();
+    /** 宝箱内容在打开时已经生效，继续只负责关闭。 */
+    acceptChest(): void {
+        if (this.mode === 'chest') {
+            this.chest = [];
+            this.resumeRewards();
         }
-        if (this.mode !== 'fight') {
-            return;
-        }
-        if (!this.aiming) {
-            this.pendingShot = true;
-        }
-        this.aiming = true;
-        this.p.crossX = this.clamp(x, 0, 540);
-        this.p.crossY = this.clamp(y, 0, 960);
     }
 
-    /** 释放后自动锁定最接近攻击线的目标。 */
-    release(): void {
-        this.aiming = false;
+    private resumeRewards(): void {
+        this.mode = 'fight';
+        if (!this.showRewards()) {
+            this.onCheckpoint();
+        }
     }
 
-    /** 顶点投影与灵弹射线共用竖屏相机，屏幕震动不影响判定。 */
-    project(point: Point): { x: number, y: number } {
-        const distance = camera.z - point.z;
-        const height = point.y - camera.y;
-        const depth = Math.max(0.045, distance * pitchCos - height * pitchSin);
-        const scale = focal / depth;
-        return { x: 270 + point.x * scale, y: 480 - (height * pitchCos + distance * pitchSin) * scale };
-    }
-
-    /** 手动换符或空匣后自动换符。 */
-    reload(): void {
-        if (this.mode !== 'fight' || this.p.ammo >= this.p.clip || this.p.reload > 0) {
-            return;
-        }
-        this.p.reload = 0.001;
-        this.onSound('reload');
-    }
-
-    /** 消耗剑意施放万剑归宗，剑雨持续期间不再累积剑意。 */
-    rain(): void {
-        if (this.mode === 'ready') {
-            this.start();
-        }
-        if (this.mode !== 'fight') {
-            return;
-        }
-        const player = this.p;
-        if (player.charge < 100) {
-            this.notify('剑意未满', 0.65);
-            return;
-        }
-        player.charge = 0;
-        player.rain = 2.6;
-        player.rainTick = 0;
-        player.inv = Math.max(player.inv, 0.86);
-        player.shake = 0.013;
-        this.ring({ x: player.x, y: 0.1, z: player.z }, 22, '#ffe295', 1.1);
-        this.notify('万 剑 归 宗', 1.06);
-        this.onSound('rain');
-    }
-
-    /** 金钟罩可以抵御鬼王天火，只击退普通敌人。 */
-    guard(): void {
-        if (this.mode === 'ready') {
-            this.start();
-        }
-        const player = this.p;
-        if (this.mode !== 'fight' || player.guardCD > 0) {
-            return;
-        }
-        player.guard = 1.65;
-        player.inv = Math.max(player.inv, player.guard);
-        player.guardCD = 3.8;
-        this.onSound('dash');
-        this.ring({ x: player.x, y: 0.1, z: player.z }, 12, '#75fff3', 0.55);
-        for (const foe of this.foes) {
-            if (foe.dead || foe.spawn > 0 || foe.boss || player.z - foe.z > 9) {
-                continue;
-            }
-            foe.impulse = 4;
-            foe.windup = 0;
-            foe.wait = 0.72;
-        }
-        this.notify('金 钟 护 体', 0.75);
-    }
-
-    /** 低帧率下分步演算，弹出三选一或结算后立即停表。 */
-    update(dt: number): void {
-        let remaining = Math.min(dt, 0.075);
-        while (remaining > 0 && (this.mode === 'fight' || this.mode === 'ready')) {
-            const step = Math.min(remaining, 1 / 60);
-            remaining -= step;
-            this.clock += step;
-            this.notifyTime = Math.max(0, this.notifyTime - step);
-            if (this.mode === 'fight') {
-                this.fight(step);
+    private showRewards(): boolean {
+        while (this.deck.pendingLevels > 0) {
+            this.deck.pendingLevels--;
+            this.choices = this.deck.offer();
+            if (this.choices.length) {
+                this.mode = 'choice';
+                this.onSound('prize');
+                this.onCheckpoint();
+                return true;
             }
         }
+        while (this.deck.pendingBoxes.length) {
+            this.chest = this.deck.openBox();
+            if (this.chest.length) {
+                this.syncBuild();
+                this.mode = 'chest';
+                this.onSound('jackpot');
+                this.onCheckpoint();
+                return true;
+            }
+        }
+        return false;
     }
 
-    private switchMode(mode: Mode): void {
-        this.mode = mode;
-        this.release();
-        this.pendingShot = false;
+    private syncBuild(): void {
+        const clip = this.deck.weapon.clip;
+        while (this.guns.length < this.deck.gunCount) {
+            this.guns.push({ slot: this.guns.length, clip, ammo: clip, fire: 0, cool: 0, reload: 0 });
+        }
+        const swords = this.skills.find(skill =>
+            skill.key === 'swords'
+        );
+        this.p.swords = swords?.level ?? 0;
+        this.syncGun();
     }
 
-    private notify(message: string, duration = 1.35): void {
-        this.notice = message;
+    private syncGun(): void {
+        const central = this.guns[0];
+        this.p.clip = central.clip;
+        this.p.ammo = central.ammo;
+        this.p.reload = central.reload;
+        this.p.fire = central.fire;
+    }
+
+    private notify(text: string, duration = 1.3): void {
+        this.notice = text;
         this.noticeLength = duration;
         this.notifyTime = duration;
     }
@@ -394,466 +380,707 @@ export class Battle {
         this.onEffect({ kind: 'ring', to, radius, color, duration });
     }
 
-    /** 战斗帧的结算顺序为阵亡、突破、清场。 */
-    private fight(dt: number): void {
-        this.seconds += dt;
-        this.comboTime -= dt;
-        this.nextSpawn -= dt;
-        if (this.comboTime <= 0) {
-            this.combo = 0;
+    /** 与竖屏三维相机使用相同的投影。逻辑原点在设计画布左上角。 */
+    project(point: Point): { x: number, y: number } {
+        const distance = 12 - point.z;
+        const height = point.y - 2.25;
+        const scale = focal / Math.max(0.045, distance * pitchCos - height * pitchSin);
+        return { x: 270 + point.x * scale, y: 480 - (height * pitchCos + distance * pitchSin) * scale };
+    }
+
+    /** 鬼王弱点位于胸口，与普通头部命中区域分离。 */
+    weakPoint(foe: Foe): Point {
+        return { x: foe.x, y: foe.eye * 0.68, z: foe.z };
+    }
+
+    /** 锁定时按点击的头部、弱点或常规身体挂点跟踪。 */
+    focusPoint(foe: Foe): Point {
+        if (foe.id === this.lockedId && this.lockedWeak) {
+            return this.weakPoint(foe);
         }
-        if (this.spawned < this.total && this.nextSpawn <= 0 && this.foes.length < 46) {
-            const count = Math.min(this.total - this.spawned, 3 + this.wave, 46 - this.foes.length);
-            for (let i = 0; i < count; i++) {
-                this.spawn();
+        const head = this.lockedId === foe.id && this.lockedHead;
+        return { x: foe.x, y: foe.eye * (head ? 1 : 0.8), z: foe.z };
+    }
+
+    private inside(x: number, y: number): boolean {
+        const box = this.aimRect;
+        return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+    }
+
+    /** 手动或自动切换均清除临时点选。 */
+    toggleAuto(): void {
+        if (this.mode === 'fight') {
+            this.unlock();
+            this.auto = !this.auto;
+            this.track();
+        }
+    }
+
+    /** 直接瞄准和轮盘拖动共用边界，超出部分不累计。 */
+    aim(x: number, y: number): void {
+        if (this.mode !== 'fight') {
+            return;
+        }
+        this.auto = false;
+        this.unlock();
+        this.p.crossX = this.clamp(x, this.aimRect.left, this.aimRect.right);
+        this.p.crossY = this.clamp(y, this.aimRect.top, this.aimRect.bottom);
+    }
+
+    /** 拖动传入相对上一触点的逻辑像素差。 */
+    drag(dx: number, dy: number): void {
+        this.aim(this.p.crossX + dx, this.p.crossY + dy);
+    }
+
+    /** 松手只由交互层收起轮盘，准星和集火保持。 */
+    release(): void {
+    }
+
+    /** 轻点只切换临时锁定，空点不清锁，弱点优先于主体。 */
+    tap(x: number, y: number): boolean {
+        if (this.mode !== 'fight' || !this.inside(x, y)) {
+            return false;
+        }
+        let target: Foe | null = null;
+        let score = Infinity;
+        let weak = false;
+        let head = false;
+        for (const foe of this.foes) {
+            if (!this.legal(foe, true)) {
+                continue;
             }
-            this.nextSpawn = Math.max(0.45, 1.26 - this.wave * 0.145);
+            const point = this.project(this.weakPoint(foe));
+            const radius = focal * foe.size / (12 - foe.z);
+            if (foe.weakHp > 0 && this.inside(point.x, point.y) && Math.hypot(x - point.x, y - point.y) <= Math.max(25, radius * 0.36)) {
+                target = foe;
+                weak = true;
+                head = false;
+                break;
+            }
+            const focus = this.project({ x: foe.x, y: foe.eye * 0.8, z: foe.z });
+            const eye = this.project({ x: foe.x, y: foe.eye, z: foe.z });
+            const d = Math.hypot(x - focus.x, (y - focus.y) * 0.6) / Math.max(20, radius * 0.68);
+            if (d <= 1 && d < score) {
+                score = d;
+                target = foe;
+                head = this.inside(eye.x, eye.y) && Math.abs(y - eye.y) < radius * 0.22;
+            }
         }
-        this.updatePlayer(dt);
-        this.updateFoes(dt);
-        if (this.p.hp <= 0) {
-            this.finish(false);
-        } else if (this.p.xp >= this.needed) {
-            this.choices = Rules.offer(this.p);
-            this.switchMode('choice');
-            this.onSound('prize');
-        } else if (this.left === 0) {
-            this.clearTime += dt;
-            if (this.clearTime > 0.94) {
-                this.finishWave();
+        if (!target) {
+            return false;
+        }
+        this.lockedId = target.id;
+        this.lockedHead = head;
+        this.lockedWeak = weak;
+        this.track();
+        return true;
+    }
+
+    private unlock(): void {
+        this.lockedId = null;
+        this.targetId = null;
+        this.lockedWeak = false;
+        this.lockedHead = false;
+    }
+
+    private legal(foe: Foe, manual = false): boolean {
+        const weapon = this.deck.weapon;
+        if (foe.dead || foe.spawn > 0 || (!manual && foe.rank === 'barrel') || !weapon.heights.includes(Rules.monsters[foe.mid].height)) {
+            return false;
+        }
+        if (Math.hypot(foe.x, 12 - foe.z) > weapon.range) {
+            return false;
+        }
+        const point = this.project(this.focusPoint(foe));
+        return this.inside(point.x, point.y);
+    }
+
+    private byId(id: number | null): Foe | undefined {
+        return this.foes.find(foe =>
+            foe.id === id
+        );
+    }
+
+    /** 自动优先选正在进攻的目标，同距离时保留先生成者。 */
+    private track(): void {
+        let target = this.byId(this.lockedId);
+        if (!target || !this.legal(target, true) || (this.lockedWeak && !target.weakHp)) {
+            this.unlock();
+            target = undefined;
+        }
+        if (!target && this.auto) {
+            let best = Infinity;
+            for (const foe of this.foes) {
+                if (!this.legal(foe)) {
+                    continue;
+                }
+                const priority = foe.attack > 0 || foe.windup > 0 || foe.weakTime > 0;
+                const score = Math.hypot(foe.x, 12 - foe.z) - (priority ? 100 : 0);
+                if (score < best) {
+                    target = foe;
+                    best = score;
+                }
+            }
+        }
+        if (target) {
+            this.targetId = target.id;
+            const focus = this.project(this.focusPoint(target));
+            this.p.crossX = focus.x;
+            this.p.crossY = focus.y;
+        }
+    }
+
+    /** 以 60Hz 以内的小步推进；面板出现时立即停止本帧剩余逻辑。 */
+    update(delta: number): void {
+        let remaining = Math.min(0.075, delta);
+        while (this.mode === 'fight' && remaining > 1e-9) {
+            const dt = Math.min(remaining, 1 / 60);
+            remaining -= dt;
+            this.clock += dt;
+            this.waveTime += dt;
+            this.notifyTime = Math.max(0, this.notifyTime - dt);
+            this.comboTime = Math.max(0, this.comboTime - dt);
+            this.headTime = Math.max(0, this.headTime - dt);
+            if (!this.headTime) {
+                this.headCombo = 0;
+            }
+            if (!this.comboTime) {
+                this.combo = 0;
+            }
+            this.p.guard = Math.max(0, this.p.guard - dt);
+            this.p.rain = Math.max(0, this.p.rain - dt);
+            this.p.shake *= Math.exp(-dt * 12);
+            this.spawn();
+            this.track();
+            this.updateGuns(dt);
+            this.updateBullets(dt);
+            this.updateSkills(dt);
+            this.updateFoes(dt);
+            this.track();
+            if (this.p.hp <= 0) {
+                this.finish(false);
+                return;
+            }
+            if (this.showRewards()) {
+                return;
+            }
+            if (!this.left && !this.batches.length) {
+                this.clearTime += dt;
+                if (this.clearTime >= 0.42) {
+                    if (this.wave + 1 >= this.waveCount) {
+                        this.finish(true);
+                    } else {
+                        this.wave++;
+                        this.startWave();
+                    }
+                }
             }
         }
     }
 
-    private finishWave(): void {
-        if (this.wave === Rules.waves.length - 1) {
-            this.finish(true);
-            return;
-        }
-        if (this.wave >= Rules.waves.length) {
-            this.record = Math.max(this.record, this.kills);
-        }
-        this.p.coins += 2;
-        this.p.hp = Math.min(this.p.maxHp, this.p.hp + 24);
-        this.p.ammo = this.p.clip;
-        this.p.reload = 0;
-        this.chargeUp(20);
-        this.switchMode('rest');
+    private finish(win: boolean): void {
+        this.mode = win ? 'win' : 'lose';
+        this.choices = [];
+        this.chest = [];
+        this.deck.pendingLevels = 0;
+        this.deck.pendingBoxes.length = 0;
+        this.flights.length = 0;
+        this.projectiles.length = 0;
+        this.unlock();
+        this.onSound(win ? 'victory' : 'lose');
+    }
+
+    private startWave(): void {
+        this.foes.length = 0;
+        this.waveTime = 0;
+        this.downed = 0;
+        this.extra = 0;
+        this.clearTime = 0;
+        this.batches = Rules.rows(this.stage, this.wave).map(row =>
+            ({ row, next: row.delay, remaining: row.times })
+        );
+        this.spawn();
+        this.track();
+        this.notify(this.waveName);
         this.onSound('wave');
     }
 
-    private finish(victory: boolean): void {
-        this.record = Math.max(this.record, this.kills);
-        if (victory && (!this.bestTime || this.seconds < this.bestTime)) {
-            this.bestTime = this.seconds;
-        }
-        this.switchMode(victory ? 'win' : 'lose');
-        this.onSound(victory ? 'victory' : 'lose');
-    }
-
-    /** 每波分批进场，鬼王在第五波及无尽每波的中段出现。 */
+    /** 每行独立判断首次延迟和间隔，出生位置按同批数量排开。 */
     private spawn(): void {
-        const boss = this.wave >= 4 && this.spawned === Math.floor(this.total * 0.56);
-        let bestX = 0;
-        let bestZ = 0;
-        let score = -Infinity;
-        for (let i = 0; i < 16; i++) {
-            const distance = 17 + Math.random() * 10;
-            const x = (Math.random() - 0.5) * distance * (boss ? 0.34 : 0.73);
-            const z = this.p.z - distance;
-            let rank = Math.random();
-            for (const foe of this.foes) {
-                if (Math.abs(foe.x - x) < 1.38 && Math.abs(foe.z - z) < 1.45) {
-                    rank -= 4;
-                }
+        for (let index = 0; index < this.batches.length;) {
+            const batch = this.batches[index];
+            const row = batch.row;
+            if (batch.next > this.waveTime) {
+                index++;
+                continue;
             }
-            if (rank > score) {
-                score = rank;
-                bestX = x;
-                bestZ = z;
+            for (let i = 0; i < row.count; i++) {
+                const spread = (i - (row.count - 1) / 2) * 1.83;
+                const jitter = row.times > 1 ? (this.deck.random() - 0.5) * 5.2 : 0;
+                const z = row.z + (i % 2) * 2;
+                this.place(row, row.x + spread + jitter, z);
             }
-            if (rank > 0.72) {
-                break;
+            batch.remaining--;
+            if (batch.remaining > 0) {
+                batch.next += row.interval;
+                index++;
+            } else {
+                this.batches.splice(index, 1);
             }
         }
-        if (boss) {
-            this.notify('赤 角 鬼 王', 1.4);
-            this.onSound('wave');
-        }
-        const roll = Math.random();
-        let type: FoeType = 'grunt';
-        if (boss || roll < Math.min(0.32, 0.042 + 0.03 * this.wave)) {
-            type = 'oni';
-        } else if (roll < Math.min(0.64, 0.3 + 0.036 * this.wave)) {
-            type = 'wisp';
-        }
-        this.place(type, bestX, bestZ, boss);
     }
 
-    private place(type: FoeType, x: number, z: number, boss: boolean): void {
-        const stats = boss ? archetypes.boss : archetypes[type];
-        const base = boss ? stats.hp * Math.max(1, this.p.power * 0.65) : stats.hp;
-        const scaling = 1 + Math.pow(Math.max(0, this.wave - 4), 1.8) * 0.074;
-        const hp = Math.round(base * (1 + this.wave * 0.185) * scaling);
+    private place(row: SpawnRow, x: number, z: number): Foe {
+        const stats = Rules.monsters[row.mid];
+        const ratio = 1 + this.wave * this.stage.waveStep;
+        const hp = Math.max(1, Math.round(row.hp * ratio));
+        const boss = stats.rank === 'boss';
+        let shield = 0;
+        if (boss || stats.ai === 'armored') {
+            shield = Math.ceil(hp * (boss ? 0.09 : 0.42));
+        }
         const foe: Foe = {
             id: ++this.serial,
-            type,
+            mid: row.mid,
+            type: stats.type,
             boss,
+            name: stats.name,
+            rank: stats.rank,
             x,
             y: 0,
             z,
             hp,
             maxHp: hp,
+            shield,
+            maxShield: shield,
+            shieldBreak: 0,
+            damage: Math.round(row.attack * ratio),
+            defense: Math.round(row.defense * ratio),
+            speed: row.speed * ratio,
             size: stats.size,
             top: stats.top,
             eye: stats.eye,
-            phase: Math.random() * 20,
-            speed: stats.speed * (0.87 + Math.random() * 0.21 + Math.min(this.wave, 12) * 0.095),
+            phase: this.deck.random() * 20,
             walk: 0,
             hit: 0,
             dead: 0,
             attack: 0,
-            wait: 0.68,
-            spawn: this.mode === 'ready' ? 0 : 0.39,
+            wait: 0.65,
+            spawn: this.waveTime === 0 ? 0 : 0.32,
             windup: 0,
             impulse: 0,
-            curseCD: 0.66,
-            curse: null
+            curseCD: 1.15,
+            curse: null,
+            weakTime: 0,
+            weakHp: 0,
+            weakMax: 0,
+            stun: 0,
+            healingId: null,
+            healTime: 0,
+            slow: 0,
+            burning: 0,
+            poison: 0,
+            dotTime: 0,
+            dotPower: 0,
+            summonWait: 2.25
         };
         this.foes.push(foe);
-        this.spawned++;
-        if (foe.spawn > 0) {
-            this.ring(foe, foe.size * 1.2, '#ff9839');
-            foe.y = -foe.top;
+        if (foe.spawn) {
+            this.ring(foe, foe.size * 1.28, '#ff9839');
         }
+        if (foe.rank === 'summon') {
+            this.extra++;
+        }
+        if (boss) {
+            this.notify(foe.name + ' · 降临');
+        }
+        return foe;
     }
 
-    private center(foe: Foe): Point {
-        return { x: foe.x, y: foe.eye * 0.85, z: foe.z };
-    }
-
-    private reach(foe: Foe): number {
-        return foe.boss ? archetypes.boss.reach : archetypes[foe.type].reach;
-    }
-
-    private distanceSquared(a: Point, b: Point): number {
-        const x = a.x - b.x;
-        const y = a.y - b.y;
-        const z = a.z - b.z;
-        return x * x + y * y + z * z;
-    }
-
-    /** 优先攻击即将抵达各自攻击线的敌人。 */
-    private nearest(excluded?: Set<Foe>): Foe | null {
-        let target: Foe | null = null;
-        let best = Infinity;
-        for (const foe of this.foes) {
-            if (foe.dead || foe.spawn > 0.18 || excluded?.has(foe)) {
+    /** 单枪独立扣除完整齐射所需弹量，弹量不足时保留余弹直至换弹结束。 */
+    private updateGuns(dt: number): void {
+        const weapon = this.deck.weapon;
+        const count = weapon.count[this.weaponLevel - 1];
+        for (const gun of this.guns) {
+            gun.fire = Math.max(0, gun.fire - dt * 9);
+            gun.cool = Math.max(0, gun.cool - dt);
+            if (gun.reload > 0) {
+                gun.reload += dt / weapon.reload;
+                if (gun.reload < 1) {
+                    continue;
+                }
+                gun.reload = 0;
+                gun.ammo = gun.clip;
+            }
+            if (gun.cool > 1e-8) {
                 continue;
             }
-            const distance = this.p.z - foe.z - this.reach(foe) + Math.abs(foe.x) * 0.07;
-            if (distance < best) {
-                best = distance;
-                target = foe;
+            const canFire = gun.ammo >= count;
+            if (canFire) {
+                gun.ammo -= count;
+                gun.fire = 1;
+                gun.cool = weapon.interval / this.p.rate;
+                for (let i = 0; i < count; i++) {
+                    this.shoot(gun, i - (count - 1) / 2);
+                }
+                this.onSound('shot');
             }
-        }
-        return target;
-    }
-
-    /** 连锁和剑雨按距离依次命中不同的目标。 */
-    private nearby(excluded: Set<Foe>, from: Point, radius: number): Foe | null {
-        let target: Foe | null = null;
-        let best = radius * radius;
-        for (const foe of this.foes) {
-            if (foe.dead || foe.spawn > 0.24 || excluded.has(foe)) {
-                continue;
-            }
-            const distance = this.distanceSquared(foe, from);
-            if (distance < best) {
-                target = foe;
-                best = distance;
-            }
-        }
-        return target;
-    }
-
-    private chargeUp(amount: number): void {
-        if (this.p.rain <= 0) {
-            this.p.charge = Math.min(100, this.p.charge + amount * this.p.chargeRate);
-        }
-    }
-
-    /** 伤害只结算一次，死亡动画期间不再进入选敌集合。 */
-    private damage(foe: Foe, raw: number, point: Point, crit = false, magic = false): void {
-        if (foe.dead) {
-            return;
-        }
-        const value = Math.max(1, Math.round(raw));
-        foe.hp = Math.max(0, foe.hp - value);
-        foe.hit = 1;
-        this.onEffect({
-            kind: 'hit',
-            to: point,
-            value,
-            crit,
-            dead: foe.hp === 0,
-            magic,
-            target: foe
-        });
-        this.chargeUp(0.66);
-        if (foe.hp > 0) {
-            this.onSound(crit ? 'crit' : 'hit');
-            return;
-        }
-        this.onSound('kill');
-        foe.dead = 0.001;
-        foe.curse = null;
-        this.kills++;
-        this.downed++;
-        this.p.xp++;
-        this.combo++;
-        this.comboTime = 2.3;
-        this.bestCombo = Math.max(this.bestCombo, this.combo);
-        this.chargeUp(3.45);
-        this.p.hp = Math.min(this.p.maxHp, this.p.hp + this.p.leech);
-        if (this.kills % 5 === 0 || foe.type === 'oni') {
-            let amount = 1;
-            if (foe.boss) {
-                amount = 6;
-            } else if (foe.type === 'oni') {
-                amount = 2;
-            }
-            this.p.coins += amount;
-            this.onEffect({ kind: 'coin', to: point, value: amount });
-            this.onSound('coin');
-        }
-        if (foe.type === 'oni') {
-            this.ring(foe, 3.2, '#ffc55c');
-        }
-    }
-
-    private updatePlayer(dt: number): void {
-        const player = this.p;
-        player.inv = Math.max(0, player.inv - dt);
-        player.guard = Math.max(0, player.guard - dt);
-        player.guardCD = Math.max(0, player.guardCD - dt);
-        player.shake *= Math.exp(-dt * 11);
-        player.fire = Math.max(0, player.fire - dt * 9);
-        player.cool = Math.max(-dt, player.cool - dt);
-        if (player.reload > 0) {
-            player.reload += dt / 0.92;
-            if (player.reload >= 1) {
-                player.reload = 0;
-                player.ammo = player.clip;
-            }
-        }
-        const manual = this.aiming || this.pendingShot;
-        const target = manual ? null : this.nearest();
-        if (!manual) {
-            const focus = target ? this.project(this.center(target)) : { x: 270, y: 480 };
-            player.crossX = focus.x;
-            player.crossY = focus.y;
-        }
-        if ((manual || target) && player.cool <= 0 && !player.reload && player.ammo > 0) {
-            this.fire(manual);
-            this.pendingShot = false;
-        }
-        if (player.reload > 0) {
-            this.pendingShot = false;
-        }
-        this.updateSwords(dt);
-        this.updateRain(dt);
-    }
-
-    /** 从准星反投影到世界，按深度处理贯穿，再独立结算爆破、雷法和分弹。 */
-    private fire(manual: boolean): void {
-        const player = this.p;
-        player.cool += (manual ? 0.102 : 0.145) / player.rate;
-        player.fire = 1;
-        player.ammo--;
-        player.shake = Math.max(0.0018, player.shake);
-        this.onSound('shot');
-        const dx = (player.crossX - 270) / focal;
-        const dy = (480 - player.crossY) / focal;
-        const length = Math.sqrt(1 + dx * dx + dy * dy);
-        const dir = { x: dx / length, y: (pitchCos * dy - pitchSin) / length, z: -(pitchCos + pitchSin * dy) / length };
-        const contacts: Contact[] = [];
-        for (const foe of this.foes) {
-            if (foe.dead || foe.spawn > 0.18) {
-                continue;
-            }
-            const distance = (foe.z - camera.z) / dir.z;
-            const x = dir.x * distance;
-            const y = camera.y + dir.y * distance;
-            const centerY = this.clamp(y, foe.type === 'wisp' ? 0.95 : foe.top * 0.2, foe.eye + 0.07);
-            if (Math.hypot(x - foe.x, y - centerY) > foe.size * 0.59 + 0.022 * distance) {
-                continue;
-            }
-            const point = { x: foe.x * 0.41 + x * 0.59, y: centerY, z: foe.z };
-            contacts.push({ foe, point });
-        }
-        contacts.sort((a, b) =>
-            b.foe.z - a.foe.z
-        );
-        const used = new Set<Foe>();
-        const base = 37 * player.power * (manual ? 1.2 : 1);
-        if (contacts.length > 0) {
-            const last = Math.min(player.pierce, contacts.length - 1);
-            this.onEffect({ kind: 'beam', to: contacts[last].point, style: 'jade' });
-            for (let i = 0; i <= last; i++) {
-                const { foe, point } = contacts[i];
-                const weakSpot = manual && point.y > foe.eye * 0.94 && Math.abs(point.x - foe.x) < 0.22 * foe.size;
-                const crit = Math.random() < player.crit || weakSpot;
-                this.damage(foe, base * (crit ? 2 : 1) * (i === 0 ? 1 : 0.83), point, crit);
-                used.add(foe);
-            }
-            this.secondaryHits(contacts[0], base, used);
-        } else {
-            const distance = dir.y < -0.04 ? Math.min(60, -camera.y / dir.y) : 60;
-            const to = { x: dir.x * distance, y: camera.y + dir.y * distance, z: camera.z + dir.z * distance };
-            this.onEffect({ kind: 'beam', to, style: 'jade' });
-        }
-        for (let i = 0; i < player.split; i++) {
-            const target = this.nearest(used);
-            if (!target) {
-                break;
-            }
-            const to = this.center(target);
-            this.onEffect({ kind: 'beam', to, style: 'jade' });
-            this.damage(target, base * 0.66, to, false, true);
-            used.add(target);
-        }
-        if (player.ammo === 0) {
-            this.reload();
-        }
-    }
-
-    private secondaryHits(first: Contact, base: number, used: Set<Foe>): void {
-        const player = this.p;
-        if (player.blast > 0) {
-            this.ring(first.foe, 3.62, '#ffb846', 0.29);
-            let count = 0;
-            for (const foe of this.foes) {
-                if (!foe.dead && foe.spawn < 0.18 && foe !== first.foe && this.distanceSquared(foe, first.foe) < 13) {
-                    this.damage(foe, base * player.blast, this.center(foe), false, true);
-                    count++;
-                    if (count >= 8) {
-                        break;
-                    }
+            if (!gun.ammo || !canFire) {
+                gun.reload = 0.0001;
+                if (!gun.slot) {
+                    this.onSound('reload');
                 }
             }
         }
-        let previous = first.point;
-        for (let i = 0; i < player.chain; i++) {
-            const target = this.nearby(used, previous, 7.4);
-            if (!target) {
-                break;
+        this.syncGun();
+    }
+
+    /** 各枪从自己的枪口射向同一锁定平面。伤害、弹道和穿透次数均在发射时固定。 */
+    private shoot(gun: Gun, offset: number): void {
+        const weapon = this.deck.weapon;
+        const target = this.byId(this.targetId);
+        const z = target?.z ?? -7;
+        const u = (this.p.crossX - 270) / focal;
+        const v = (480 - this.p.crossY) / focal;
+        const factor = (12 - z) / (pitchCos + pitchSin * v);
+        const to = { x: u * factor + offset * 0.21, y: 2.25 + (v * pitchCos - pitchSin) * factor, z };
+        const x = gunOffsets[gun.slot];
+        const dx = to.x - x;
+        const dy = to.y - 1.65;
+        const dz = z - 11.2;
+        const len = Math.hypot(dx, dy, dz);
+        const bullet: Projectile = {
+            slot: gun.slot,
+            x,
+            y: 1.65,
+            z: 11.2,
+            dx: dx / len,
+            dy: dy / len,
+            dz: dz / len,
+            speed: weapon.speed,
+            age: 0,
+            aimX: this.p.crossX,
+            aimY: this.p.crossY,
+            left: weapon.range,
+            power: weapon.attack * this.p.power * (1 + 0.19 * (this.weaponLevel - 1)),
+            heights: weapon.heights,
+            pierce: weapon.pierce,
+            hits: []
+        };
+        this.projectiles.push(bullet);
+        this.onEffect({ kind: 'beam', slot: gun.slot, to, style: 'jade' });
+    }
+
+    /** 用深度平面扫过本步所有命中，先处理近处目标，同一子弹不会重复命中。 */
+    private updateBullets(dt: number): void {
+        const ordered = this.foes.slice().sort((a, b) =>
+            b.z - a.z
+        );
+        for (let i = this.projectiles.length - 1; i >= 0; i--) {
+            const bullet = this.projectiles[i];
+            const travel = Math.min(bullet.left, bullet.speed * dt);
+            bullet.age += dt;
+            bullet.left -= travel;
+            for (const foe of ordered) {
+                if (foe.dead || foe.spawn || !bullet.heights.includes(Rules.monsters[foe.mid].height)) {
+                    continue;
+                }
+                const length = (foe.z - bullet.z) / bullet.dz;
+                if (length < 0 || length > travel || bullet.hits.includes(foe.id)) {
+                    continue;
+                }
+                const x = bullet.x + length * bullet.dx;
+                const y = bullet.y + length * bullet.dy;
+                const floor = foe.type === 'wisp' ? 0.9 : 0.18;
+                if (Math.abs(foe.x - x) > foe.size * 0.57 || y < floor || y > foe.top) {
+                    continue;
+                }
+                const point = { x, y, z: foe.z };
+                const weak = foe.weakHp > 0 && Math.hypot(x - foe.x, y - this.weakPoint(foe).y) <= foe.size * 0.185;
+                const head = !weak && foe.rank !== 'barrel' && y >= foe.eye * 0.94;
+                this.damage(foe, bullet.power, point, head, weak, false);
+                bullet.hits.push(foe.id);
+                if (bullet.hits.length > bullet.pierce) {
+                    bullet.left = 0;
+                    break;
+                }
             }
-            const to = this.center(target);
-            this.onEffect({ kind: 'beam', from: previous, to, style: 'arc' });
-            this.damage(target, base * player.lightning, to, false, true);
-            used.add(target);
-            previous = to;
+            if (bullet.left <= 0) {
+                this.projectiles.splice(i, 1);
+            } else {
+                bullet.x += bullet.dx * travel;
+                bullet.y += bullet.dy * travel;
+                bullet.z += bullet.dz * travel;
+            }
         }
     }
 
-    /** 每柄剑独立计时，尽量分散目标，抵达时才造成伤害。 */
-    private updateSwords(dt: number): void {
-        for (let i = this.flights.length - 1; i >= 0; i--) {
-            const shot = this.flights[i];
-            shot.left -= dt;
-            if (!shot.target.dead) {
-                shot.to.x = shot.target.x;
-                shot.to.z = shot.target.z;
+    /** 破盾、击破弱点与雷击共用中断流程，不能在失衡期间保留上次攻墙姿势。 */
+    private stagger(foe: Foe, seconds: number): void {
+        foe.staggerAt = this.clock;
+        foe.stun = seconds;
+        foe.walk = 0;
+        foe.windup = 0;
+        foe.attack = 0;
+    }
+
+    /** 独立弱点只扣部位生命；其余命中先结算防御与头部倍率，再消耗护盾。 */
+    private damage(foe: Foe, raw: number, point: Point, head = false, weak = false, magic = true): void {
+        if (foe.dead || foe.spawn) {
+            return;
+        }
+        const base = Math.max(1, raw - foe.defense);
+        const value = Math.round(base * (head ? Rules.headMultiplier : 1));
+        foe.hit = 1;
+        if (weak && foe.weakHp > 0) {
+            foe.weakHp = Math.max(0, foe.weakHp - value);
+            if (!foe.weakHp) {
+                foe.weakTime = 0;
+                foe.curse = null;
+                this.stagger(foe, 2.1);
+                this.notify('击破弱点 · 首领失衡');
+                this.ring(foe, 4.5, '#80faff');
+                if (this.lockedWeak && this.lockedId === foe.id) {
+                    this.unlock();
+                }
             }
-            if (shot.left <= 0) {
-                this.damage(shot.target, shot.power, shot.to, false, true);
+        } else {
+            if (head) {
+                this.headCombo++;
+                this.headTime = Rules.headWindow;
+            }
+            const blocked = Math.min(value, foe.shield);
+            foe.shield -= blocked;
+            if (blocked && !foe.shield) {
+                foe.shieldBreak = 0.45;
+                this.stagger(foe, 0.78);
+                this.ring(foe, 3.6, '#8fd7ff');
+            }
+            foe.hp = Math.max(0, foe.hp - value + blocked);
+        }
+        this.onEffect({
+            kind: 'hit',
+            to: point,
+            target: foe,
+            value,
+            crit: head || weak,
+            dead: !foe.hp,
+            magic
+        });
+        if (foe.hp) {
+            this.onSound(head || weak ? 'crit' : 'hit');
+            return;
+        }
+        foe.dead = 0.001;
+        foe.walk = 0;
+        foe.stun = 0;
+        foe.attack = 0;
+        foe.windup = 0;
+        foe.weakHp = 0;
+        foe.weakTime = 0;
+        foe.healingId = null;
+        if (foe.rank === 'barrel') {
+            this.ring(foe, 5.5, '#ff8d25');
+            for (const other of this.foes) {
+                if (!other.dead && Math.hypot(other.x - foe.x, other.z - foe.z) < 5.5) {
+                    this.damage(other, 175 * this.p.power, this.focusPoint(other));
+                }
+            }
+            return;
+        }
+        this.onSound('kill');
+        this.kills++;
+        this.downed++;
+        this.combo++;
+        this.comboTime = Rules.killWindow;
+        this.bestCombo = Math.max(this.bestCombo, this.combo);
+        this.p.xp += Rules.monsters[foe.mid].xp;
+        while (this.needed && this.p.xp >= this.needed) {
+            this.p.xp -= this.needed;
+            this.p.level++;
+            this.deck.pendingLevels++;
+        }
+        this.deck.rollBox(foe.mid, this.wave + 1);
+    }
+
+    /** 技能按各自冷却自动触发。没有合法目标时不消耗冷却。 */
+    private updateSkills(dt: number): void {
+        for (let i = this.flights.length - 1; i >= 0; i--) {
+            const flight = this.flights[i];
+            const target = this.byId(flight.targetId);
+            if (!target || target.dead) {
+                this.flights.splice(i, 1);
+                continue;
+            }
+            flight.to.x = target.x;
+            flight.to.z = target.z;
+            flight.left -= dt;
+            if (flight.left <= 0) {
+                this.damage(target, flight.power, flight.to);
                 this.flights.splice(i, 1);
             }
         }
-        const player = this.p;
-        for (let i = 0; i < player.swords; i++) {
-            this.swordTimers[i] = (this.swordTimers[i] ?? (0.45 + 0.14 * i)) - dt;
-            if (this.swordTimers[i] > 0) {
+        for (const skill of this.skills) {
+            skill.cool = Math.max(0, skill.cool - dt);
+            if (skill.cool > 0) {
                 continue;
             }
-            const marked = new Set<Foe>();
-            for (const flight of this.flights) {
-                marked.add(flight.target);
-            }
-            const target = this.nearest(marked) || this.nearest();
-            if (!target) {
+            const live = this.foes.filter(foe =>
+                !foe.dead && !foe.spawn && foe.rank !== 'barrel'
+            );
+            if (!live.length) {
                 continue;
             }
-            const to = this.center(target);
-            const duration = 0.18 + 0.004 * (player.z - to.z);
-            const power = 58 * player.swordPower * (0.72 + 0.28 * player.power);
-            this.swordTimers[i] = Math.max(0.62, 1.66 / player.swordRate);
-            this.flights.push({ target, to, left: duration, power });
-            this.onEffect({ kind: 'sword', index: i, target, to, duration });
+            live.sort((a, b) =>
+                b.z - a.z
+            );
+            if (this.cast(skill, live)) {
+                skill.cool = skill.duration;
+            }
         }
     }
 
-    private updateRain(dt: number): void {
-        const player = this.p;
-        if (player.rain <= 0) {
-            return;
-        }
-        player.rain = Math.max(0, player.rain - dt);
-        player.rainTick -= dt;
-        if (player.rainTick > 0) {
-            return;
-        }
-        player.rainTick += 0.11;
-        const used = new Set<Foe>();
-        for (let i = 0; i < 3; i++) {
-            const target = this.nearby(used, camera, 45);
-            if (!target) {
+    private cast(skill: SkillState, targets: Foe[]): boolean {
+        const source = Rules.skills.find(config =>
+            config.key === skill.key
+        )!;
+        const level = skill.level;
+        const scale = (1 + 0.28 * (level - 1)) * (level === 6 ? 1.5 : 1);
+        const power = source.power * scale * this.p.power;
+        const count = Math.min(targets.length, 2 + level);
+        const first = targets[0];
+        switch (skill.key) {
+            case 'swords':
+                for (let index = 0; index < level; index++) {
+                    const foe = targets[index % targets.length];
+                    const to = this.focusPoint(foe);
+                    const duration = 0.18 + (12 - foe.z) * 0.004;
+                    this.flights.push({ to, left: duration, targetId: foe.id, power });
+                    this.onEffect({ kind: 'sword', index, to, target: foe, duration });
+                }
+                break;
+            case 'guard':
+                if (first.z < 2 && !targets.some(foe =>
+                    foe.weakTime > 0
+                )) {
+                    return false;
+                }
+                this.p.guard = 1.65 * scale;
+                this.onSound('dash');
+                this.ring({ x: 0, y: 0.1, z: 12 }, 15, '#72ffde');
+                break;
+            case 'heal':
+                if (this.p.hp >= this.p.maxHp) {
+                    return false;
+                }
+                this.p.hp = Math.min(this.p.maxHp, this.p.hp + Math.ceil(source.power * scale));
+                this.ring({ x: 0, y: 0.1, z: 12 }, 12, '#aaff95');
+                break;
+            case 'orb':
+            case 'rain':
+                if (skill.key === 'rain') {
+                    this.p.rain = 0.6;
+                    this.onSound('rain');
+                }
+                for (let i = 0; i < count; i++) {
+                    const foe = targets[i];
+                    const to = this.focusPoint(foe);
+                    const from = { x: to.x + 1.9, y: to.y + 6, z: to.z - 0.5 };
+                    this.onEffect({ kind: 'beam', from, to, style: skill.key === 'rain' ? 'rain' : 'jade' });
+                    this.damage(foe, power, to);
+                }
+                break;
+            case 'chain':
+                this.chain(targets, power, count);
+                break;
+            case 'storm':
+            case 'talisman': {
+                const elite = targets.find(foe =>
+                    foe.boss || foe.rank === 'elite'
+                );
+                const foe = elite ?? first;
+                const to = this.focusPoint(foe);
+                this.onEffect({ kind: 'beam', from: { x: foe.x, y: 10, z: foe.z }, to, style: 'arc' });
+                if (skill.key === 'storm' && !foe.boss) {
+                    this.stagger(foe, 1.2);
+                }
+                const shieldDamage = skill.key === 'talisman' ? foe.shield : 0;
+                this.damage(foe, power + shieldDamage, to);
                 break;
             }
-            used.add(target);
-            const to = this.center(target);
-            const from = { x: to.x + 1.8 + Math.random() * 3, y: to.y + 6 + Math.random() * 4, z: to.z - 0.5 };
-            this.onEffect({ kind: 'beam', from, to, style: 'rain' });
-            this.damage(target, 66 * player.power * player.rainPower, to, true, true);
+            default:
+                return this.area(skill.key, targets, power);
+        }
+        return true;
+    }
+
+    private chain(targets: Foe[], power: number, count: number): void {
+        let previous: Point = { x: 0, y: 1.8, z: 10.5 };
+        for (let i = 0; i < count; i++) {
+            const foe = targets.shift()!;
+            const to = this.focusPoint(foe);
+            this.onEffect({ kind: 'beam', from: previous, to, style: 'arc' });
+            this.damage(foe, power, to);
+            previous = to;
+            targets.sort((a, b) =>
+                Math.hypot(a.x - to.x, a.z - to.z) - Math.hypot(b.x - to.x, b.z - to.z)
+            );
         }
     }
 
-    /** 受击后短暂无敌，同一批攻击不会重复扣血。 */
+    private area(key: string, targets: Foe[], power: number): boolean {
+        const center = key === 'meteor' ? targets[targets.length - 1] : targets[0];
+        let used = false;
+        for (const foe of targets) {
+            const distance = Math.hypot(foe.x - center.x, foe.z - center.z);
+            if (key === 'lance') {
+                if (Math.abs(foe.x - center.x) > 1.25) {
+                    continue;
+                }
+            } else if (key === 'thorns') {
+                if (foe.z < 3) {
+                    continue;
+                }
+            } else if (distance > 4.7) {
+                continue;
+            }
+            used = true;
+            if (key === 'frost') {
+                foe.slow = 2.5;
+            } else if (key === 'poison' || key === 'fire') {
+                if (key === 'fire') {
+                    foe.burning = 2.1;
+                } else {
+                    foe.poison = 3.1;
+                }
+                foe.dotPower = Math.max(foe.dotPower, power * 0.55);
+            } else if ((key === 'wind' || key === 'meteor') && !foe.boss) {
+                foe.impulse = 2.3;
+                foe.windup = 0;
+            } else if (key === 'vortex' && !foe.boss) {
+                foe.x += (center.x - foe.x) * 0.6;
+                foe.z += (center.z - foe.z) * 0.6;
+            }
+            this.damage(foe, power, this.focusPoint(foe));
+        }
+        if (used) {
+            const hot = key === 'fire' || key === 'blast' || key === 'meteor';
+            this.ring(center, 4.7, hot ? '#ffac42' : '#69eaf4');
+        }
+        return used;
+    }
+
     private hurt(amount: number): void {
-        const player = this.p;
-        if (player.inv > 0) {
+        if (this.p.guard > 0 || this.p.hp <= 0) {
             return;
         }
-        const value = Math.round(amount * (1 + Math.max(0, this.wave - 4) * 0.26));
-        player.hp = Math.max(0, player.hp - value);
-        player.inv = 0.54;
-        player.shake = 0.063;
-        this.onEffect({ kind: 'hurt', to: { x: player.x, y: 0.24, z: player.z }, value });
+        this.p.hp = Math.max(0, this.p.hp - amount);
+        this.p.shake = 0.055;
+        this.onEffect({ kind: 'hurt', to: { x: 0, y: 0.24, z: 12 }, value: amount });
         this.onSound('hurt');
     }
 
-    /** 鬼王进场后周期性施放天火。固定站位下可用金钟罩或剑雨抵挡。 */
-    private bossSpell(foe: Foe, dt: number): void {
-        foe.curseCD -= dt;
-        if (foe.curseCD <= 0) {
-            foe.curse = 1.25;
-            foe.curseCD = 4.1;
-            this.notify('天火将落  ·  开启金钟罩', 1.24);
-            this.onSound('reload');
-        }
-        if (foe.curse === null) {
-            return;
-        }
-        foe.curse -= dt;
-        if (foe.curse <= 0) {
-            this.ring({ x: this.p.x, y: 0.24, z: this.p.z }, 4.2, '#ff4114', 0.53);
-            this.hurt(27);
-            this.onSound('wave');
-            foe.curse = null;
-        }
-    }
-
+    /** 行为按失衡、首领技能、治疗、普通攻墙顺序执行。 */
     private updateFoes(dt: number): void {
         for (let i = this.foes.length - 1; i >= 0; i--) {
             const foe = this.foes[i];
@@ -865,81 +1092,144 @@ export class Battle {
                 }
                 continue;
             }
-            foe.hit = Math.max(0, foe.hit - dt * 6);
-            foe.wait -= dt;
-            foe.attack = Math.max(0, foe.attack - dt * 3.5);
             foe.spawn = Math.max(0, foe.spawn - dt);
-            if (foe.spawn > 0) {
-                foe.y = -foe.top * Math.pow(foe.spawn / 0.39, 2);
+            foe.y = -foe.top * Math.pow(foe.spawn / 0.32, 2);
+            foe.hit = Math.max(0, foe.hit - dt * 6);
+            foe.shieldBreak = Math.max(0, foe.shieldBreak - dt);
+            foe.attack = Math.max(0, foe.attack - dt * 3.5);
+            if (foe.spawn || foe.rank === 'barrel') {
                 continue;
             }
-            foe.y = 0;
-            if (foe.boss) {
+            foe.slow = Math.max(0, foe.slow - dt);
+            foe.burning = Math.max(0, foe.burning - dt);
+            foe.poison = Math.max(0, foe.poison - dt);
+            if (foe.burning || foe.poison) {
+                foe.dotTime -= dt;
+                if (foe.dotTime <= 0) {
+                    foe.dotTime += 0.5;
+                    this.damage(foe, foe.dotPower, this.focusPoint(foe));
+                }
+            }
+            if (foe.dead) {
+                continue;
+            }
+            const ai = Rules.monsters[foe.mid].ai;
+            foe.wait -= dt;
+            foe.stun = Math.max(0, foe.stun - dt);
+            if (foe.stun > 0) {
+                continue;
+            }
+            if (ai === 'boss') {
                 this.bossSpell(foe, dt);
+                if (foe.weakTime > 0) {
+                    continue;
+                }
+            } else if (ai === 'heal') {
+                this.heal(foe, dt);
             }
             this.advance(foe, dt);
             this.separate(foe, i, dt);
         }
-        // 挤压完成后统一收回屏幕边界，避免无法移动时出现视野外的敌人。
         for (const foe of this.foes) {
-            foe.z = this.clamp(foe.z, -17.8, this.p.z - this.reach(foe));
-            const width = (this.p.z - foe.z) * 0.407 - foe.size * 0.49;
+            const reach = Rules.monsters[foe.mid].reach;
+            foe.z = this.clamp(foe.z, -17.8, 12 - reach);
+            const width = (12 - foe.z) * 0.4 - foe.size * 0.49;
             foe.x = this.clamp(foe.x, -width, width);
         }
     }
 
-    /** 普通妖灵在攻击线前蓄力，鬼王蓄力更久并预告震地。 */
+    /** 首次蓄能尽早展示机制，后续每十二秒触发；命中在同帧到期检查之前结算。 */
+    private bossSpell(foe: Foe, dt: number): void {
+        foe.summonWait -= dt;
+        if (foe.summonWait <= 0) {
+            foe.summonWait = 7;
+            const summons = this.foes.filter(other =>
+                other.rank === 'summon' && !other.dead
+            );
+            const row = Rules.row(this.stage, 'spawn', 0, 0, 1, 1, foe.x, foe.z);
+            for (let i = 0; i < Math.min(2, 4 - summons.length); i++) {
+                this.place(row, foe.x + (i ? 1.8 : -1.8), foe.z + 0.5);
+            }
+        }
+        foe.curseCD -= dt;
+        if (foe.curseCD <= 0) {
+            foe.weakTime = Rules.weakWindow;
+            foe.weakMax = Math.ceil(foe.maxHp * Rules.weakRatio);
+            foe.weakHp = foe.weakMax;
+            foe.curseCD = 12;
+            foe.windup = 0;
+            this.notify('点选红框 · 击破弱点', 2.4);
+        }
+        if (foe.weakTime > 0) {
+            foe.weakTime = Math.max(0, foe.weakTime - dt);
+            foe.curse = foe.weakTime;
+            if (foe.weakTime === 0) {
+                foe.weakHp = 0;
+                foe.curse = null;
+                this.ring(foe, 8, '#ff5c27');
+                this.hurt(foe.damage);
+            }
+        }
+    }
+
+    /** 治疗连线只在源和目标均存活时有效。 */
+    private heal(source: Foe, dt: number): void {
+        source.healTime -= dt;
+        if (source.healTime > 0) {
+            return;
+        }
+        source.healTime = 0.65;
+        let target: Foe | null = null;
+        for (const foe of this.foes) {
+            if (foe === source || foe.dead || foe.spawn || foe.rank === 'barrel' || foe.hp === foe.maxHp) {
+                continue;
+            }
+            if (!target || foe.hp / foe.maxHp < target.hp / target.maxHp) {
+                target = foe;
+            }
+        }
+        source.healingId = target?.id ?? null;
+        if (target) {
+            target.hp = Math.min(target.maxHp, target.hp + Math.ceil(target.maxHp * 0.016));
+        }
+    }
+
     private advance(foe: Foe, dt: number): void {
         if (foe.impulse > 0) {
             const impulse = Math.min(dt * 17, foe.impulse);
             foe.z -= impulse;
             foe.impulse -= impulse;
+            return;
         }
-        const dx = this.p.x - foe.x;
-        const dz = this.p.z - foe.z;
+        const stats = Rules.monsters[foe.mid];
+        const dx = -foe.x;
+        const dz = 12 - foe.z;
         const distance = Math.hypot(dx, dz);
-        const reach = this.reach(foe);
         if (foe.windup > 0) {
             foe.windup = Math.max(0, foe.windup - dt);
-            if (foe.windup === 0) {
+            if (!foe.windup) {
                 foe.attack = 1;
-                foe.wait = foe.boss ? 1.4 : 1.25 + Math.random() * 0.5;
-                if (foe.boss) {
-                    this.ring(foe, 8.3, '#ff5829', 0.48);
-                }
-                if (distance < reach + 0.9) {
-                    this.hurt(this.meleeDamage(foe));
+                foe.wait = foe.boss ? 1.8 : 1.45;
+                if (distance < stats.reach + 0.9) {
+                    this.hurt(foe.damage);
                 }
             }
-        } else if (distance < reach + 0.36 && foe.wait <= 0) {
-            foe.windup = foe.boss ? 0.95 : 0.29;
-            if (foe.boss) {
-                this.ring(foe, 8.3, '#ff3415', 0.95);
-                this.notify('鬼王震地  ·  开启金钟罩', 0.95);
-            }
-        } else if (distance > reach && foe.impulse <= 0) {
-            const step = Math.min(foe.speed * dt * (1 - 0.56 * foe.hit), distance - reach);
+        } else if (distance < stats.reach + 0.36 && foe.wait <= 0) {
+            foe.windup = Rules.windupSeconds(foe.mid);
+        } else if (foe.attack === 0 && dz > stats.reach + 0.0001) {
+            // 城墙是平面。偏离中轴的怪物到墙即停，避免横向挤向中心并在收招时踏步。
+            const speed = foe.speed * (foe.slow ? 0.35 : 1);
+            const step = Math.min(speed * dt, (dz - stats.reach) * distance / dz);
             foe.x += dx / distance * step;
             foe.z += dz / distance * step;
             foe.walk = 1;
         }
     }
 
-    private meleeDamage(foe: Foe): number {
-        if (foe.boss) {
-            return 24;
-        }
-        if (foe.type === 'oni') {
-            return 16;
-        }
-        return foe.type === 'wisp' ? 7 : 9;
-    }
-
-    /** 每对敌人只做一次水平面分离，避免重复推挤。 */
     private separate(foe: Foe, index: number, dt: number): void {
         for (let j = index - 1; j >= 0; j--) {
             const other = this.foes[j];
-            if (other.dead) {
+            if (other.dead || other.rank === 'barrel' || other.spawn) {
                 continue;
             }
             const x = foe.x - other.x;

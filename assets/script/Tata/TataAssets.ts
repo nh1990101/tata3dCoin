@@ -23,6 +23,9 @@ export class TataAssets {
                 this.group('World', Texture2D, this.textures),
                 this.group('Audio', AudioClip, this.sounds)
             ]);
+            for (const key of ['sword', 'elixir', 'gourd', 'scroll']) {
+                this.textures.set(key, await this.acquire('Res/Tata/Pool/icon_' + key + '/texture', Texture2D));
+            }
             this.brush = await this.acquire('Res/Tata/Type/Brush', TTFFont);
         } catch (error) {
             this.dispose();

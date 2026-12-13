@@ -1,4 +1,4 @@
-import { Button, Color, Font, HorizontalTextAlignment, Label, Node, Sprite, SpriteFrame, UITransform } from 'cc';
+import { BlockInputEvents, Button, Color, Font, Graphics, HorizontalTextAlignment, Label, Node, Sprite, SpriteFrame, UITransform } from 'cc';
 import { BaseBtn } from '../Component/BaseComp/BaseBtn';
 import { BaseLabel } from '../Component/BaseComp/BaseLabel';
 import { BaseSprite } from '../Component/BaseComp/BaseSprite';
@@ -86,5 +86,62 @@ export class HudElements {
         label.outlineColor = new Color(22, 14, 8, 165);
         label.outlineWidth = 1.5;
         return label;
+    }
+
+    /** 战中弹窗共用黛青底、鎏金压边和山影，避免复用已经烘焙旧规则文字的背景图。 */
+    modal(parent: Node, title: string): Node {
+        const page = this.node(parent, title, 270, 480, 540, 960);
+        page.addComponent(BlockInputEvents);
+        const ink = page.addComponent(Graphics);
+        ink.fillColor = new Color(4, 20, 28, 230);
+        ink.rect(-270, -480, 540, 960);
+        ink.fill();
+        for (let i = 0; i < 14; i++) {
+            ink.fillColor = new Color(34, 104, 104, 16);
+            ink.ellipse(0, 402, 300 - i * 15, 270 - i * 12);
+            ink.fill();
+        }
+        for (const sign of [-1, 1]) {
+            for (const y of [-480, 250]) {
+                ink.fillColor = new Color(31, 76, 76, 166);
+                ink.moveTo(sign * 270, y + 190);
+                ink.lineTo(sign * 239, y + 140);
+                ink.lineTo(sign * 216, y + 168);
+                ink.lineTo(sign * 186, y + 81);
+                ink.lineTo(sign * 164, y + 98);
+                ink.lineTo(sign * 98, y);
+                ink.lineTo(sign * 270, y);
+                ink.close();
+                ink.fill();
+                ink.fillColor = new Color(11, 42, 48, 230);
+                ink.moveTo(sign * 270, y + 104);
+                ink.lineTo(sign * 234, y + 60);
+                ink.lineTo(sign * 203, y + 97);
+                ink.lineTo(sign * 123, y);
+                ink.lineTo(sign * 270, y);
+                ink.close();
+                ink.fill();
+            }
+            ink.lineWidth = 1.2;
+            ink.strokeColor = new Color(238, 193, 109, 159);
+            for (const y of [-415, 368]) {
+                ink.moveTo(sign * 270, y);
+                ink.lineTo(sign * 224, y);
+                ink.lineTo(sign * 215, y + 9);
+                ink.lineTo(sign * 174, y + 9);
+                ink.moveTo(sign * 270, y - 6);
+                ink.lineTo(sign * 195, y - 6);
+                ink.lineTo(sign * 187, y + 2);
+                ink.lineTo(sign * 148, y + 2);
+                ink.stroke();
+            }
+        }
+        ink.strokeColor = new Color(235, 197, 120, 100);
+        ink.circle(0, 383, 81);
+        ink.stroke();
+        ink.circle(0, 383, 86);
+        ink.stroke();
+        this.readout(page, '标题', 270, 88, 430, 58, '#ffe6a6').setText(title);
+        return page;
     }
 }

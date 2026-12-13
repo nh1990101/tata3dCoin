@@ -7,6 +7,7 @@ CCEffect %{
         cullMode: none
       properties:
         pose: { value: [0, 0, 0, 0] }
+        action: { value: [0, 0, 0, 0] }
         form: { value: [0.01, 0, 0, 0] }
 }%
 
@@ -20,6 +21,7 @@ CCProgram spirit-vs %{
   out vec3 dye;
   uniform Animation {
     vec4 pose;
+    vec4 action;
     vec4 form;
   };
   // 各关节的旋转顺序和模型局部坐标一致，输入为弧度。
@@ -37,16 +39,34 @@ CCProgram spirit-vs %{
     float atk = pose.w;
     float unit = form.x;
     float die = form.y;
-    float phase = t * mix(9.8,6.7,form.w);
-    float stepSize = sin(phase)*pose.y*(1.0-atk);
-    float breath = sin(t*3.5);
-    float lean = mix(.15*pose.y+.43*atk-.24*hit-.86*die,.12*atk-.1*hit-.38*die,form.z);
-    float lift = mix(1.4+1.2*breath+4.0*abs(stepSize),10.0*breath+4.0*sin(phase*.55),form.z);
+    float brace = action.x;
+    float stagger = action.y;
+    float chantWeight = action.z;
+    float recoil = action.w;
+    float wisp = form.z;
+    float heavy = form.w;
+    float phase = t * mix(9.8,6.7,heavy);
+    float stepSize = sin(phase)*pose.y;
+    float breath = sin(t*mix(3.5,2.65,heavy));
+    float sway = sin(phase*.58);
+    float fatigue = sin(5.7*t)*stagger;
     float joint = a_texCoord.x;
     float flutter = a_texCoord.y;
     vec3 p = a_position;
+
+    // 臀部以上的前倾与后仰绕腰部进行，双脚和阴影不受攻击姿态影响。
+    float lean = .09*pose.y - .118*brace + mix(.245,.196,heavy)*atk;
+    lean += .013*breath - .145*recoil + .168*stagger + .018*fatigue - .041*chantWeight;
+    float lift = 1.2*breath + 2.8*abs(stepSize) - 4.0*brace - 5.2*atk;
+    lift += 2.4*recoil - 7.5*stagger + 1.45*fatigue + 2.1*chantWeight;
+    float advance = 9.0*atk - 3.0*brace - 5.0*recoil;
+    if (wisp > .5) {
+      lean = .115*atk-.08*brace-.11*recoil+.08*stagger;
+      lift = 8.0*breath+3.0*sin(phase*.55)-6.0*atk-8.5*stagger;
+      advance = 23.0*atk-8.0*recoil-6.0*brace;
+    }
     float wave = t*5.1-flutter*3.1+p.x;
-    p.yz += flutter*vec2(.1*sin(wave),.09*cos(wave));
+    p.yz += flutter*vec2(.10*sin(wave),.09*cos(wave));
     if (joint > .5) {
       vec3 axis;
       vec3 angles;
@@ -54,28 +74,47 @@ CCProgram spirit-vs %{
       float side = (joint == 2.0 || joint == 4.0) ? 1.0 : -1.0;
       if (joint < 1.5) {
         axis = vec3(0.0,122.0,5.0);
-        angles = vec3(-lean*.81+.032*breath,-.085*stepSize,.037*breath);
-        height = breath*1.25;
+        float nod = -.62*lean+.021*breath+.15*stagger+.028*fatigue-.054*chantWeight;
+        angles = vec3(nod,-.068*stepSize+.022*sway,.014*breath+.019*fatigue);
+        height = breath*.85-stagger*2.0;
       } else if (joint < 3.5) {
-        if (form.z > .5) {
+        if (wisp > .5) {
           axis = vec3(24.0*side,141.0,0.0);
-          angles = vec3(0.0,0.0,side*(.17*breath+.32*atk));
+          angles = vec3(0.0,0.0,side*(.17*breath+.32*atk-.12*brace));
         } else {
+          // 双臂先抬起外展再向前合击，头部随肩部下沉。失衡时手臂放低。
           axis = vec3(38.0*side,108.0,0.0);
-          angles = vec3(side*.44*stepSize-.73*atk+.045*breath,-side*.31*atk,side*.055*breath);
+          float raise = 1.16*brace+.67*atk+1.10*chantWeight;
+          float reach = .31*brace-.39*atk+.32*chantWeight+.11*recoil;
+          float roll = .07+.35*brace+.43*chantWeight-.085*stagger;
+          angles = vec3(side*.4*stepSize-raise+.052*breath+.26*stagger+.034*fatigue,
+                        side*(reach+.018*sway),side*(roll+.042*breath));
         }
       } else {
         axis = vec3(17.0*side,54.0,0.0);
-        angles = vec3(-side*.67*stepSize,0.0,0.0);
+        angles = vec3(-side*.63*stepSize,0.0,0.0);
         height = max(0.0,side*stepSize*6.0);
       }
       p = turn(p-axis*unit,angles)+axis*unit;
       p.y += height*unit;
     }
-    p = turn(p*(1.0-.999*die*die),vec3(lean,.082*stepSize,.045*stepSize+die*die*1.65+form.z*.12*breath));
-    p.yz += vec2(lift-13.0*atk+9.0*hit-18.0*die,35.0*atk-20.0*hit-106.0*lean)*unit;
+    if (joint < 3.5) {
+      float weight = mix(smoothstep(15.0,68.0,a_position.y/unit),1.0,max(wisp,step(.5,joint)));
+      vec3 hip = vec3(0.0,54.0*unit,0.0);
+      vec3 upper = turn(p-hip,vec3(lean,.068*stepSize+.015*sway,.022*stepSize+.012*fatigue))+hip;
+      upper.yz += vec2(lift,advance)*unit;
+      p = mix(p,upper,weight);
+    }
+    // 退场只下沉、收拢，避免定格在横躺或攻击姿势。
+    float fade = smoothstep(0.0,1.0,die);
+    p = turn(p*(1.0-.999*fade),vec3(-.43*fade,0.0,.14*fade));
+    p.y -= 18.0*fade*unit;
     vec4 eye = cc_matView * cc_matWorld * vec4(p,1.0);
-    vec3 c = mix(a_color.rgb,vec3(1.0,.76,.45),hit*.89);
+    // 受击光带自下而上扫过，连续命中仍保留面部和甲片的明暗关系。
+    float heat = hit*hit;
+    float stripe = abs(a_position.y/unit + .28*a_position.x/unit - (48.0 + (1.0-hit)*144.0));
+    float spark = (1.0-smoothstep(0.0,22.0,stripe))*hit;
+    vec3 c = a_color.rgb*(1.0+.38*heat) + vec3(.32,.075,.012)*heat + vec3(.76,.33,.045)*spark;
     c = mix(c,vec3(1.0,.18,.025),min(1.0,die*1.28));
     dye = mix(sqrt(max(c,vec3(0.0))),vec3(1.0,.92,.78),smoothstep(19.0,76.0,-eye.z));
     return cc_matProj * eye;

@@ -1,0 +1,216 @@
+CCEffect %{
+  techniques:
+  - passes:
+    - vert: pass-sky-vs:vert
+      frag: pass-sky-fs:frag
+      rasterizerState:
+        cullMode: none
+      properties:
+        mainTexture: { value: white }
+        skyState: { value: [3, 0, 0, 0] }
+}%
+
+CCProgram pass-sky-vs %{
+  precision highp float;
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  out vec2 passUV;
+  vec4 vert () {
+    passUV = a_texCoord;
+    return cc_matProj * (cc_matView * cc_matWorld) * vec4(a_position, 1.0);
+  }
+}%
+
+CCProgram pass-sky-fs %{
+  precision highp float;
+  #include <legacy/output-standard>
+  in vec2 passUV;
+  uniform sampler2D mainTexture;
+  uniform PassWeather {
+    vec4 skyState;
+  };
+
+  // 两层山雾、枝叶、灯笼和地面均来自原始底图，只采样一次。
+  float flecks(vec2 p, float cells, float size, float t) {
+    vec2 tile = floor(p * cells);
+    vec2 local = fract(p * cells) - 0.5;
+    vec3 h = fract(tile.xyx * vec3(0.1031, 0.11369, 0.13787));
+    h += dot(h, h.yzx + 19.19);
+    vec2 seed = fract((h.xx + h.yz) * h.zy);
+    local -= (seed - 0.5) * 0.72;
+    float weight = size * (0.36 + seed.x * 0.64);
+    float point = 1.0 - smoothstep(0.0, weight, length(local));
+    return point * (0.69 + 0.31 * sin(6.283 * seed.y + t));
+  }
+
+  float bambooLeaf(vec2 p, vec2 direction, float width) {
+    float k = clamp(dot(p, direction) / dot(direction, direction), 0.0, 1.0);
+    float middle = 4.0 * k * (1.0 - k);
+    float offset = length(p - k * direction + vec2(0.0, 0.007 * middle));
+    return 1.0 - smoothstep(width * middle, width * middle + 0.0014, offset);
+  }
+
+  float fork(vec2 p) {
+    float y = p.y;
+    float zig = abs(fract(y * 16.0) - 0.5) * 0.041;
+    zig += abs(fract(y * 32.0 + 0.33) - 0.5) * 0.017;
+    zig += abs(fract(y * 84.0) - 0.5) * 0.008;
+    float d = abs(p.x + zig - y * 0.22);
+    float branch = abs(p.x + zig + y * 0.53 - 0.089);
+    d = min(d, branch + max(0.119 - y, 0.0) + max(y - 0.19, 0.0));
+    return (1.0 - smoothstep(0.0, 0.0022, d)) + 0.24 * (1.0 - smoothstep(0.0, 0.018, d));
+  }
+
+  vec4 frag () {
+    vec2 uv = passUV;
+    vec2 p = uv * vec2(0.5625, 1.0);
+    vec3 base = texture(mainTexture, uv).rgb;
+    float chapter = skyState.x;
+    float t = skyState.y;
+    float luma = dot(base, vec3(0.25, 0.65, 0.10));
+    float side = abs(uv.x - 0.5);
+    float red = smoothstep(0.13, 0.39, base.r - base.g);
+    float bright = smoothstep(0.55, 0.96, luma);
+    float roofline = mix(0.242, 0.308, smoothstep(0.18, 0.44, side));
+    float sky = (1.0 - smoothstep(roofline, roofline + 0.02, uv.y)) *
+                smoothstep(0.25, 0.44, base.g) * (1.0 - red);
+    float leaves = red * max(1.0 - smoothstep(0.098, 0.127, uv.y),
+                   smoothstep(0.214, 0.245, uv.y) * (1.0 - smoothstep(0.28, 0.326, uv.y)) *
+                   smoothstep(0.31, 0.409, side));
+    float ground = smoothstep(0.487, 0.51, uv.y);
+    float sunDistance = length(p - vec2(0.433, 0.205));
+    float halo = 1.0 - smoothstep(0.048, 0.18, sunDistance);
+    float disc = bright * smoothstep(0.80, 0.982, base.r) * (1.0 - smoothstep(0.077, 0.096, sunDistance));
+    float depth = smoothstep(0.008, 0.292, uv.y);
+    vec3 zenith;
+    vec3 horizon;
+    vec3 ambient;
+    vec3 crown;
+    vec3 celestial;
+    vec3 accents = vec3(0.0);
+    float night = 0.0;
+
+    if (chapter < 3.5) {
+      // 寒山：枝头的雪色随原树冠明暗变化，前后两层雪片错速下落。
+      zenith = vec3(0.13, 0.37, 0.59);
+      horizon = vec3(0.78, 0.95, 1.0);
+      ambient = vec3(0.57, 0.83, 1.0);
+      crown = vec3(0.76, 0.935, 1.0);
+      celestial = vec3(0.93, 0.995, 1.0);
+      if (uv.y < 0.65) {
+        float flakes = flecks(p + vec2(0.012, -0.032) * t, 24.0, 0.071, t);
+        flakes += flecks(p + vec2(0.033, -0.071) * t, 13.0, 0.081, t);
+        accents = vec3(0.87, 0.98, 1.0) * flakes * (1.0 - smoothstep(0.41, 0.65, uv.y));
+      }
+    } else if (chapter < 4.5) {
+      // 竹谷：层叠绿雾与近景墨竹。
+      zenith = vec3(0.026, 0.265, 0.255);
+      horizon = vec3(0.74, 0.907, 0.582);
+      ambient = vec3(0.29, 0.68, 0.49);
+      crown = vec3(0.29, 0.61, 0.15);
+      celestial = vec3(1.0, 1.0, 0.74);
+      if (uv.y < 0.5) {
+        accents = vec3(0.98, 0.99, 0.46) * flecks(p - vec2(0.0, -0.009) * t, 14.0, 0.051, t * 2.8);
+      }
+    } else if (chapter < 5.5) {
+      // 雷云：柔和的云内闪光，不使用全屏白闪。
+      zenith = vec3(0.096, 0.039, 0.235);
+      horizon = vec3(0.55, 0.36, 0.84);
+      ambient = vec3(0.42, 0.25, 0.73);
+      crown = vec3(0.62, 0.22, 0.71);
+      celestial = vec3(0.89, 0.80, 1.0);
+      night = 0.44;
+      if (uv.y < 0.31) {
+        float pulse = max(0.0, cos(1.09 * t - 0.55));
+        pulse *= pulse;
+        pulse *= pulse;
+        float bolt = fork(p - vec2(0.193, 0.0));
+        accents = vec3(0.59, 0.71, 1.0) * (bolt + 0.115) * (0.11 + pulse * pulse * 0.81) * sky;
+      }
+    } else if (chapter < 6.5) {
+      // 黄昏：云层被夕照染成琥珀色。
+      zenith = vec3(0.57, 0.233, 0.16);
+      horizon = vec3(1.0, 0.785, 0.265);
+      ambient = vec3(1.0, 0.61, 0.24);
+      crown = vec3(0.94, 0.48, 0.038);
+      celestial = vec3(1.0, 0.995, 0.74);
+      accents = vec3(0.15, 0.08, 0.012) * sky * smoothstep(0.64, 1.0, sin(32.0 * uv.x + 24.0 * uv.y + t * 0.15));
+    } else if (chapter < 7.5) {
+      // 月夜：月轮、细星和朱灯分开保留亮度。
+      zenith = vec3(0.017, 0.04, 0.145);
+      horizon = vec3(0.099, 0.251, 0.49);
+      ambient = vec3(0.115, 0.21, 0.48);
+      crown = vec3(0.14, 0.21, 0.43);
+      celestial = vec3(0.81, 0.94, 1.0);
+      night = 0.81;
+      if (uv.y < 0.33) {
+        accents = vec3(0.72, 0.89, 1.0) * flecks(p, 28.0, 0.055, t * 1.7) * sky;
+      }
+    } else if (chapter < 8.5) {
+      // 赤焰：燃红的云脊和沿风升起的余烬。
+      zenith = vec3(0.26, 0.04, 0.119);
+      horizon = vec3(1.0, 0.218, 0.043);
+      ambient = vec3(0.78, 0.19, 0.081);
+      crown = vec3(0.97, 0.159, 0.022);
+      celestial = vec3(1.0, 0.79, 0.36);
+      night = 0.33;
+      if (uv.y < 0.62) {
+        accents = vec3(1.0, 0.57, 0.13) * flecks(p * vec2(1.55, 0.75) + vec2(-0.017, 0.039) * t, 17.0, 0.068, t * 2.2);
+      }
+    } else if (chapter < 9.5) {
+      // 星河：两道青碧光带缓慢游移。
+      zenith = vec3(0.027, 0.042, 0.197);
+      horizon = vec3(0.019, 0.45, 0.51);
+      ambient = vec3(0.056, 0.53, 0.64);
+      crown = vec3(0.094, 0.54, 0.56);
+      celestial = vec3(0.62, 1.0, 0.98);
+      night = 0.60;
+      if (uv.y < 0.33) {
+        float d = p.y - 0.27 + p.x * 0.48 + sin(13.0 * p.x + t * 0.27) * 0.027;
+        float stream = 1.0 - smoothstep(0.0, 0.043, abs(d));
+        stream += 0.33 * (1.0 - smoothstep(0.0, 0.017, abs(d + 0.047)));
+        float stars = flecks(p, 42.0, 0.069, t * 2.0);
+        accents = sky * (vec3(0.08, 0.49, 0.37) * stream + stars * vec3(0.89, 1.0, 0.97));
+      }
+    } else {
+      // 金阙：玫瑰色朝霞与金轮。
+      zenith = vec3(0.354, 0.212, 0.55);
+      horizon = vec3(1.0, 0.67, 0.47);
+      ambient = vec3(0.934, 0.61, 0.74);
+      crown = vec3(0.97, 0.57, 0.195);
+      celestial = vec3(1.0, 0.993, 0.812);
+      if (uv.y < 0.33) {
+        float d = abs(sunDistance - 0.119);
+        float ring = 1.0 - smoothstep(0.0, 0.0017, d);
+        ring += 0.48 * (1.0 - smoothstep(0.0, 0.001, abs(d - 0.006)));
+        accents = vec3(1.0, 0.79, 0.31) * sky * (ring + flecks(p + vec2(-0.009, 0.018) * t, 22.0, 0.065, t));
+      }
+    }
+
+    vec3 graded = base * (vec3(0.45 - 0.32 * night) + ambient * 0.51);
+    graded += ambient * luma * (0.22 - 0.16 * night);
+    graded = mix(graded, base, red * (0.51 + 0.44 * smoothstep(0.66, 0.94, base.r)));
+    vec3 clouds = mix(zenith, horizon, depth) * (0.57 + 0.86 * luma);
+    clouds = mix(clouds, celestial, bright * (0.64 - 0.37 * night));
+    clouds = mix(clouds, celestial, 0.34 * halo);
+    clouds = mix(clouds, celestial * (0.49 + 0.55 * luma), disc);
+    graded = mix(graded, clouds, sky);
+    graded = mix(graded, crown * (0.24 + 1.68 * luma), leaves);
+    graded += (1.0 - night) * vec3(0.15, 0.1, 0.04) * ground * smoothstep(0.73, 0.9, base.r);
+    if (chapter < 3.5) {
+      graded = mix(graded, vec3(0.77, 0.906, 1.0), ground * 0.28 + leaves * 0.28);
+    } else if (chapter < 4.5 && uv.y < 0.215 && side > 0.1) {
+      float sideShift = step(0.5, uv.x) * 0.031;
+      vec2 q = vec2((0.5 - side) * 0.5625, uv.y - sideShift);
+      q -= vec2(0.11, 0.084 + 0.003 * sin(t * 1.3));
+      float ink = bambooLeaf(q, vec2(0.084, 0.064), 0.007);
+      ink += bambooLeaf(q, vec2(0.063, 0.019), 0.005);
+      ink += bambooLeaf(q, vec2(0.039, 0.089), 0.007);
+      ink += bambooLeaf(q, vec2(0.012, 0.067), 0.005);
+      graded = mix(graded, vec3(0.044, 0.235, 0.168), min(1.0, ink) * 0.94);
+    }
+    return CCFragOutput(vec4(SRGBToLinear(clamp(graded + accents, 0.0, 1.0)), 1.0));
+  }
+}%
