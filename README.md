@@ -1,11 +1,45 @@
-# Pure — Cocos Creator 3.8.8 纯净客户端框架工程
+# 镇妖录 · 云阙关
 
-基于现有客户端架构提取的零业务耦合框架模板，包含公共 UI 组件、网络层 Proto/HTTP、ZIP 配置表解析与多语言、资源受管加载与对象池、UI 窗口管理、图集原图目录以及 7 个编辑器扩展插件。
+国风第一人称竖屏守关游戏，基于 **Cocos Creator 3.8.8**、TypeScript 和 [PureCocosProject](https://github.com/nh1990101/PureCocosProject)。玩家站定山门，以灵弹和飞剑击退妖潮，突破境界后从三种功法中选择一项。将铜钱投入聚宝阁，推落符印和实物法宝来增强本局战力。
 
-## 目录结构
+[运行与构建](TATA.md) · [项目记忆与交接](AIContext/Progress.md) · [玩法设计](AIContext/GameDesign.md) · [工程架构](AIContext/Architecture.md) · [技术决策](AIContext/Decisions.md) · [候选方向](AIContext/Roadmap.md)
+
+| 守关 | 推币祈福 | 境界突破 |
+| --- | --- | --- |
+| ![固定机位战斗](AIContext/screenshots/battle.png) | ![青霄剑落袋](AIContext/screenshots/pusher.png) | ![功法三选一](AIContext/screenshots/choice.png) |
+
+## 在新电脑上开始
+
+安装 Creator 3.8.8 和 Node.js，模板推荐 Node.js 22 或更高版本。首次拉取在 PowerShell 中运行以下命令。
+
+```powershell
+git clone https://github.com/nh1990101/tata.git
+Set-Location tata
+npm.cmd ci
+npm.cmd ci --prefix "extensions/protobufjs自动化"
+```
+
+用 Creator 导入当前目录，等待资源导入后打开 [Main.scene](assets/scenes/Main.scene)，点击预览。界面和关卡由启动脚本在运行时创建。按住拖动瞄准，松手自动追敌。点击右上角的「推币祈福」进入聚宝阁。
+
+## 验证工程
+
+在工程根目录运行逻辑回归测试。若 Creator 安装在其他位置，请将环境变量改为实际的版本目录。
+
+```powershell
+$env:COCOS_CREATOR_ROOT = 'D:/cocos/Creator/3.8.8'
+node --test tools/tata/tata.test.cjs
+```
+
+发布时在 Creator 中选择 Web Mobile，启动场景使用 `Main.scene`。生成的 `build/web-mobile`、缓存和本地依赖按 [.gitignore](.gitignore) 排除。具体操作见 [TATA.md](TATA.md)。
+
+## Pure 框架参考
+
+本工程沿用模板的公共 UI 组件、网络层、ZIP 配置表、多语言、资源管理、对象池及编辑器扩展。`assets/script/Tata` 与 `assets/remote/Res/Tata` 分别存放游戏业务和资源。以下保留模板的目录与扩展说明。
+
+### 目录结构
 
 ```text
-Pure/
+tata/
 ├── AtlasSource/                    # 图集原图目录（合图源图存放处，输出至 assets/remote/Res/Atlas）
 ├── extensions/                     # 7 个编辑器扩展插件
 │   ├── auto-texture-compress/      # Res 目录纹理压缩预设自动同步（UI-alpha / UI-JPG）
@@ -33,25 +67,16 @@ Pure/
         ├── Common/                 # AssetMgr, DelayedAssetCache, EventManager, BaseMgr, LangMgr, SoundMgr, TimerMgr, RedPointMgr, Tools, CheckBox...
         ├── Component/              # UIMananger, BaseWin, BaseComp, BasePage, PageController, FlyNotice/FlyNoticeMgr, BaseComp/*...
         ├── Config/                 # ConfigMgr + 5 个基础表 Typings
+        ├── Tata/                   # 镇妖录战斗、推币与界面逻辑
         ├── Loading/                # Loading 框架启动器
         └── WebSocket/              # GameWebSocket, ProtoNetworkMgr, ProtoConfig, WsPacket, Http/*, proto/*
 ```
 
-## 快速开始
+### 协议工具
 
-1. 安装依赖（Node.js 22+）：
-   ```powershell
-   npm.cmd install
-   ```
-2. 使用 **Cocos Creator 3.8.8** 打开 `D:\Project\Pure`，打开场景 `assets/scenes/Main.scene` 即可直接预览运行。
-3. 编译与测试 Proto 协议：
-   ```powershell
-   npm.cmd run proto
-   npm.cmd run proto:check
-   npm.cmd run proto:test
-   ```
+修改协议后执行 `npm.cmd run proto`，然后运行 `npm.cmd run proto:check` 和 `npm.cmd run proto:test`。
 
-## 业务扩展指引
+### 业务扩展指引
 
 - **新增业务协议**：在 `proto/protocol/` 下新增 `.proto` 并在 `proto/protocol/routes.json` 登记 `messageId`，运行 `npm.cmd run proto` 或在编辑器点击 **扩展 → protobufjs → 构建**。
 - **新增配置表**：在 `assets/script/Config/Typings/` 添加接口，在 `ConfigMgr.ts` 声明对应 `Map` 属性与 `TABLE_PRIMARY_KEYS`（若主键非首列），打包进 `assets/resources/ConfigForClient.zip` 即可自动解压并完成 `$Lang$` 多语言替换。

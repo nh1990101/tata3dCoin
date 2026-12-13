@@ -1,0 +1,91 @@
+CCEffect %{
+  techniques:
+  - passes:
+    - vert: spirit-vs:vert
+      frag: spirit-fs:frag
+      rasterizerState:
+        cullMode: none
+      properties:
+        pose: { value: [0, 0, 0, 0] }
+        form: { value: [0.01, 0, 0, 0] }
+}%
+
+CCProgram spirit-vs %{
+  precision highp float;
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+  in vec3 a_position;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+  out vec3 dye;
+  uniform Animation {
+    vec4 pose;
+    vec4 form;
+  };
+  // 各关节的旋转顺序和模型局部坐标一致，输入为弧度。
+  vec3 turn(vec3 p, vec3 r) {
+    vec3 s = sin(r);
+    vec3 c = cos(r);
+    p.xy = mat2(c.z,s.z,-s.z,c.z) * p.xy;
+    p.xz = mat2(c.y,-s.y,s.y,c.y) * p.xz;
+    p.yz = mat2(c.x,s.x,-s.x,c.x) * p.yz;
+    return p;
+  }
+  vec4 vert () {
+    float t = pose.x;
+    float hit = pose.z;
+    float atk = pose.w;
+    float unit = form.x;
+    float die = form.y;
+    float phase = t * mix(9.8,6.7,form.w);
+    float stepSize = sin(phase)*pose.y*(1.0-atk);
+    float breath = sin(t*3.5);
+    float lean = mix(.15*pose.y+.43*atk-.24*hit-.86*die,.12*atk-.1*hit-.38*die,form.z);
+    float lift = mix(1.4+1.2*breath+4.0*abs(stepSize),10.0*breath+4.0*sin(phase*.55),form.z);
+    float joint = a_texCoord.x;
+    float flutter = a_texCoord.y;
+    vec3 p = a_position;
+    float wave = t*5.1-flutter*3.1+p.x;
+    p.yz += flutter*vec2(.1*sin(wave),.09*cos(wave));
+    if (joint > .5) {
+      vec3 axis;
+      vec3 angles;
+      float height = 0.0;
+      float side = (joint == 2.0 || joint == 4.0) ? 1.0 : -1.0;
+      if (joint < 1.5) {
+        axis = vec3(0.0,122.0,5.0);
+        angles = vec3(-lean*.81+.032*breath,-.085*stepSize,.037*breath);
+        height = breath*1.25;
+      } else if (joint < 3.5) {
+        if (form.z > .5) {
+          axis = vec3(24.0*side,141.0,0.0);
+          angles = vec3(0.0,0.0,side*(.17*breath+.32*atk));
+        } else {
+          axis = vec3(38.0*side,108.0,0.0);
+          angles = vec3(side*.44*stepSize-.73*atk+.045*breath,-side*.31*atk,side*.055*breath);
+        }
+      } else {
+        axis = vec3(17.0*side,54.0,0.0);
+        angles = vec3(-side*.67*stepSize,0.0,0.0);
+        height = max(0.0,side*stepSize*6.0);
+      }
+      p = turn(p-axis*unit,angles)+axis*unit;
+      p.y += height*unit;
+    }
+    p = turn(p*(1.0-.999*die*die),vec3(lean,.082*stepSize,.045*stepSize+die*die*1.65+form.z*.12*breath));
+    p.yz += vec2(lift-13.0*atk+9.0*hit-18.0*die,35.0*atk-20.0*hit-106.0*lean)*unit;
+    vec4 eye = cc_matView * cc_matWorld * vec4(p,1.0);
+    vec3 c = mix(a_color.rgb,vec3(1.0,.76,.45),hit*.89);
+    c = mix(c,vec3(1.0,.18,.025),min(1.0,die*1.28));
+    dye = mix(sqrt(max(c,vec3(0.0))),vec3(1.0,.92,.78),smoothstep(19.0,76.0,-eye.z));
+    return cc_matProj * eye;
+  }
+}%
+
+CCProgram spirit-fs %{
+  precision highp float;
+  in vec3 dye;
+  vec4 frag () {
+    return vec4(dye,1.0);
+  }
+}%

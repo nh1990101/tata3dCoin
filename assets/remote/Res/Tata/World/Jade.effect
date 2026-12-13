@@ -1,0 +1,78 @@
+CCEffect %{
+  techniques:
+  - passes:
+    - vert: jade-vs:vert
+      frag: jade-fs:frag
+      rasterizerState:
+        cullMode: none
+      properties:
+        lightState: { value: [0.35, 0, 0, 0] }
+}%
+
+CCProgram jade-vs %{
+  precision highp float;
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+  in vec3 a_position;
+  in vec3 a_normal;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+  out vec3 vTint;
+  out vec3 vFinish;
+  out vec3 vNormal;
+  out vec3 vEye;
+  out vec3 vPoint;
+  vec4 vert () {
+    mat4 modelView = cc_matView * cc_matWorld;
+    vec4 p = modelView * vec4(a_position,1.0);
+    vNormal = mat3(modelView)*a_normal;
+    vEye = -p.xyz;
+    vPoint = a_position;
+    vTint = a_color.rgb;
+    vFinish = vec3(a_texCoord,a_color.a);
+    // 近景法器采用 48 度视野，与 74 度场景共用一次深度测试。
+    p.xy *= 1.69246;
+    return cc_matProj*p;
+  }
+}%
+
+CCProgram jade-fs %{
+  precision highp float;
+  in vec3 vTint;
+  in vec3 vFinish;
+  in vec3 vNormal;
+  in vec3 vEye;
+  in vec3 vPoint;
+  uniform Lacquer {
+    vec4 lightState;
+  };
+  vec4 frag () {
+        vec3 v=normalize(vEye);
+          vec3 n=normalize(vNormal);
+          if(dot(n,v)<0.) n=-n;
+          vec3 r=reflect(-v,n);
+          vec3 l=normalize(vec3(-.5,.9,.14));
+          float diff=dot(n,l);
+          float rim=pow(1.-clamp(dot(n,v),0.,1.),3.);
+          float metal=vFinish.x;
+          float gloss=vFinish.y;
+          float light=.53+.39*diff+.22*smoothstep(-.22,.18,diff);
+          vec3 base=vTint*mix(vec3(.73,.83,.93),vec3(1.08,1.,.92),light)*light;
+          float h=r.y+.21*r.x;
+          float sky=.19+.52*smoothstep(-.21,.16,h)+.41*smoothstep(.32,.55,h);
+          sky+=.34*(1.-smoothstep(.02,.11,abs(h+.32)));
+          sky+=.26*(1.-smoothstep(.03,.32,abs(h+.85)));
+          float strip=1.-smoothstep(.025,.105,abs(h-.23));
+          float gleam=pow(max(0.,dot(l,r)),22.)+.25*pow(max(0.,-r.x),45.);
+          vec3 spec=mix(vec3(.65,.9,1.),vec3(1.,.93,.72),metal);
+          vec3 col=mix(base,vTint*sky+base*.24,metal);
+          col+=spec*gloss*(.20*strip+.68*gleam+.20*rim);
+          col+=metal*vec3(.21,.13,.04)*smoothstep(.58,.91,h);
+          col+=vTint*rim*.18;
+          float grain=sin(dot(vPoint,vec3(910.,210.,381.)))*sin(dot(vPoint,vec3(-21.,450.,820.)));
+          col+=.016*grain*vTint;
+          vec3 glow=vTint*(.82+lightState.x*.25+lightState.y*.08)+vec3(.33,.21,.17)*rim;
+          col=mix(col,glow,vFinish.z);
+        return vec4(max(col,vec3(0.0)),1.0);
+  }
+}%

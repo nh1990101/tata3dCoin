@@ -3,6 +3,7 @@ import { AssetMgr } from '../Common/AssetMgr';
 import { GlobalData } from '../Common/GlobalData';
 import { lang, LangMgr } from '../Common/LangMgr';
 import { ConfigMgr } from '../Config/ConfigMgr';
+import { TataGame } from '../Tata/TataGame';
 
 const { ccclass, property } = _decorator;
 
@@ -29,7 +30,7 @@ export class Loading extends Component {
             if (!this.isValid) {
                 return;
             }
-            this.onBootstrapReady();
+            await this.onBootstrapReady();
         } catch (error) {
             console.error('[Pure] 框架启动失败:', error);
             this.setNotice('框架启动失败，请查看控制台日志');
@@ -71,10 +72,12 @@ export class Loading extends Component {
         this.resourcesLoaded = true;
     }
 
-    /** 框架就绪后的业务接入点：可在此打开首个业务窗口或发起登录。 */
-    protected onBootstrapReady(): void {
-        this.setNotice('Pure Framework Ready');
-        console.log('[Pure] 框架初始化完成，可通过 UIMananger.instance.showWin(...) 打开首个界面');
+    /** Pure 完成初始化后，在当前 Canvas 的 Loading 层挂载云阙关。 */
+    protected async onBootstrapReady(): Promise<void> {
+        this.setNotice('正在进入云阙关…');
+        const game = this.node.addComponent(TataGame);
+        await game.enter();
+        this.setNotice('');
     }
 
     private setNotice(content: string): void {

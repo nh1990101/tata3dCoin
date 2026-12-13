@@ -1,0 +1,138 @@
+{
+  "ver": "1.0.27",
+  "importer": "image",
+  "imported": true,
+  "uuid": "a5900e85-26d2-47bc-b00c-22406b489b7c",
+  "files": [
+    ".json",
+    ".png"
+  ],
+  "subMetas": {
+    "6c48a": {
+      "importer": "texture",
+      "uuid": "a5900e85-26d2-47bc-b00c-22406b489b7c@6c48a",
+      "displayName": "motif-chain",
+      "id": "6c48a",
+      "name": "texture",
+      "userData": {
+        "wrapModeS": "clamp-to-edge",
+        "wrapModeT": "clamp-to-edge",
+        "imageUuidOrDatabaseUri": "a5900e85-26d2-47bc-b00c-22406b489b7c",
+        "isUuid": true,
+        "visible": false,
+        "minfilter": "linear",
+        "magfilter": "linear",
+        "mipfilter": "none",
+        "anisotropy": 0
+      },
+      "ver": "1.0.22",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "f9941": {
+      "importer": "sprite-frame",
+      "uuid": "a5900e85-26d2-47bc-b00c-22406b489b7c@f9941",
+      "displayName": "motif-chain",
+      "id": "f9941",
+      "name": "spriteFrame",
+      "userData": {
+        "trimThreshold": 1,
+        "rotated": false,
+        "offsetX": 0,
+        "offsetY": 1,
+        "trimX": 8,
+        "trimY": 3,
+        "width": 125,
+        "height": 133,
+        "rawWidth": 141,
+        "rawHeight": 141,
+        "borderTop": 0,
+        "borderBottom": 0,
+        "borderLeft": 0,
+        "borderRight": 0,
+        "packable": true,
+        "pixelsToUnit": 100,
+        "pivotX": 0.5,
+        "pivotY": 0.5,
+        "meshType": 0,
+        "vertices": {
+          "rawPosition": [
+            -62.5,
+            -66.5,
+            0,
+            62.5,
+            -66.5,
+            0,
+            -62.5,
+            66.5,
+            0,
+            62.5,
+            66.5,
+            0
+          ],
+          "indexes": [
+            0,
+            1,
+            2,
+            2,
+            1,
+            3
+          ],
+          "uv": [
+            8,
+            138,
+            133,
+            138,
+            8,
+            5,
+            133,
+            5
+          ],
+          "nuv": [
+            0.05673758865248227,
+            0.03546099290780142,
+            0.9432624113475178,
+            0.03546099290780142,
+            0.05673758865248227,
+            0.9787234042553191,
+            0.9432624113475178,
+            0.9787234042553191
+          ],
+          "minPos": [
+            -62.5,
+            -66.5,
+            0
+          ],
+          "maxPos": [
+            62.5,
+            66.5,
+            0
+          ]
+        },
+        "isUuid": true,
+        "imageUuidOrDatabaseUri": "a5900e85-26d2-47bc-b00c-22406b489b7c@6c48a",
+        "atlasUuid": "",
+        "trimType": "auto"
+      },
+      "ver": "1.0.12",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    }
+  },
+  "userData": {
+    "type": "sprite-frame",
+    "fixAlphaTransparencyArtifacts": false,
+    "hasAlpha": true,
+    "redirect": "a5900e85-26d2-47bc-b00c-22406b489b7c@6c48a",
+    "compressSettings": {
+      "useCompressTexture": true,
+      "presetId": "c1dp4EwvdLrI8WF8/Iae9S"
+    }
+  }
+}
